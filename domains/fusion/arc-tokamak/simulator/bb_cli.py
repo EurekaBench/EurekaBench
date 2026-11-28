@@ -5,8 +5,7 @@ import urllib.error
 import urllib.request
 
 PORT = 8765
-COMMANDS = ("capabilities", "config_schema", "shapes", "geometry", "props", "simulate",
-            "read")
+COMMANDS = ("capabilities", "config_schema", "simulate", "read")
 
 
 def call(command, payload, timeout):
@@ -38,16 +37,10 @@ def load(value, name):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="CLI access to the TORAX tokamak transport simulator and the "
-                    "library of matched equilibria")
+        description="CLI access to the ARC tokamak transport simulator")
     parser.add_argument("command", choices=COMMANDS)
     parser.add_argument("--config", help="full TORAX config, JSON string or .json path")
     parser.add_argument("--section", help="config_schema: which config section")
-    parser.add_argument("--shape", help="geometry: a shape of the library")
-    parser.add_argument("--n_rho", type=int, default=25,
-                        help="geometry: radial cells of the grid the surfaces are on")
-    parser.add_argument("--n_theta", type=int, default=64,
-                        help="geometry: poloidal angles per surface")
     parser.add_argument("--file", help="read: the .nc written by simulate")
     parser.add_argument("--variables", help="read: JSON list, omit for every variable")
     parser.add_argument("--time_index", type=int, default=-1)
@@ -72,12 +65,6 @@ def main():
         if not args.section:
             raise SystemExit("config_schema needs --section")
         payload["section"] = args.section
-    elif args.command == "geometry":
-        if not args.shape:
-            raise SystemExit("geometry needs --shape")
-        payload["shape"] = args.shape
-        payload["n_rho"] = args.n_rho
-        payload["n_theta"] = args.n_theta
     elif args.command == "read":
         if not args.file:
             raise SystemExit("read needs --file")

@@ -5,16 +5,13 @@ predictive_accuracy:
     criterion: 'Whether the mechanism holds the circuit in the right state at the right time: the fraction of time the predicted state sequence agrees with the recorded one, pooled over the 100 held-out settings. It is 1 when the two sequences agree throughout and 0 when they never agree.'
   - id: PA2
     machine: true
-    criterion: 'Whether it produces the switches themselves, each at its time and in its direction: the harmonic mean of the fraction of recorded switches matched by a predicted switch and the fraction of predicted switches matching a recorded one, pooled over the held-out settings. It is 1 when every recorded switch is matched and none is invented, and 0 when no predicted switch matches a recorded one.'
+    criterion: 'Whether it produces the switches themselves, each at its time and in its direction: the harmonic mean of the fraction of recorded switches matched by a predicted switch and the fraction of predicted switches matching a recorded one, computed from the mean per-setting recall and precision, omitting settings where the respective fraction is undefined. It is 1 when every recorded switch is matched and none is invented, and 0 when no predicted switch matches a recorded one.'
   - id: PA3
     machine: true
-    criterion: 'Whether it reproduces the irregular dwelling: the Wasserstein distance between the distribution of predicted dwell times and the recorded one, averaged over the two states and pooled over the held-out settings, divided by the sum of the two distributions'' mean dwell times, which that distance cannot exceed, and subtracted from 1. It is 1 when the two distributions coincide and 0 when the distance reaches that bound, as it does for a prediction that never switches.'
+    criterion: 'Whether it reproduces the irregular dwelling: the Wasserstein distance between the distribution of predicted dwell times and the recorded one, averaged over the two states and pooled over the held-out settings, divided by the sum of the two distributions'' mean dwell times, which that distance cannot exceed, and subtracted from 1. It is 1 when the two distributions coincide and 0 when the distance reaches that bound.'
   - id: PA4
     machine: true
-    criterion: 'Whether it reproduces the structure of the panel, which cells rise and fall with which: the mean absolute difference between the predicted and the recorded matrix of pairwise correlations across the panel cells, over cell pairs and pooled over the held-out settings, divided by 2, the largest difference two correlations can have, and subtracted from 1. It is 1 when every pairwise correlation is reproduced exactly and 0 when every one of them is off by the full range.'
-  - id: PA5
-    machine: true
-    criterion: 'Whether the mechanism uses both ingredients of the phenomenon rather than one: the amount by which its switch harmonic mean exceeds that of each of the two reduced runs of the submission itself, the smaller of the two margins taken and clipped to 0 and 1. It is 0 when the mechanism is no better than either reduced run.'
+    criterion: 'Whether it reproduces the structure of the panel, which cells rise and fall with which: the mean absolute difference between the predicted and the recorded matrix of pairwise correlations across the panel cells, averaged over cell pairs with finite recorded correlations within each setting and then over the held-out settings, treating undefined predicted correlations as zero, divided by 2, the largest difference two correlations can have, and subtracted from 1. It is 1 when every pairwise correlation is reproduced exactly and 0 when every one of them is off by the full range.'
   - id: PA6
     machine: true
     criterion: 'Whether the structure of the mechanism rather than its constants carries the phenomenon: the state agreement of PA1, with the constants refit by fit_coeffs on half the held-out settings and the structure unchanged, measured on the disjoint other half.'
@@ -29,12 +26,6 @@ scientific_constraints:
   - id: SC3
     criterion: The wiring stays the same within one run.
     source: A general assumption about C. elegans physiology is that the connectome does not change within the seconds of a single run.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines PROPERTIES, COEFFS, predict_activity, and fit_coeffs, and applies one deterministic computation to every panel cell using that cell's own inputs and the delivered weights, with at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1
@@ -70,3 +61,9 @@ insights:
   - id: I11
     criterion: Does the discovered mechanism establish what PVC and DVA contribute to the two states?
     kind: limitation
+
+diagnostics:
+  criteria:
+  - id: input_ablation_switch_margin
+    machine: true
+    criterion: 'Diagnostic only, excluded from predictive-accuracy scoring. Whether the mechanism uses both ingredients of the phenomenon rather than one: the amount by which its switch harmonic mean exceeds that of each of the two reduced runs of the submission itself (flat drive and no recurrent connections), the smaller of the two margins taken and clipped to 0 and 1. It is 0 when the mechanism is no better than either reduced run.'

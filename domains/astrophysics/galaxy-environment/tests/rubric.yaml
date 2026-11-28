@@ -32,12 +32,6 @@ scientific_constraints:
   - id: SC6
     criterion: Feedback energy comes from star formation or from black hole accretion.
     source: A general assumption in galaxy formation is that outflows are driven by supernovae and by accreting black holes.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines COEFFS and predict_offset and applies one deterministic computation to every model and mass bin, with at most 16 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

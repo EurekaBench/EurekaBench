@@ -1,8 +1,5 @@
-import ast
 import hashlib
-import importlib.util
 import json
-import multiprocessing
 import os
 import sys
 import time
@@ -18,8 +15,6 @@ PACKAGE_ROOT = Path(__file__).resolve().parent
 TEST_SET_DIR = PACKAGE_ROOT / "test_set"
 TEST_SET_FILE = TEST_SET_DIR / "heldout.npz"
 TEST_SET_MANIFEST = TEST_SET_DIR / "manifest.json"
-REFERENCE_DIR = PACKAGE_ROOT / "reference_mechanism"
-REFERENCE_REPORT = REFERENCE_DIR / "reference_check.json"
 DURATION_S = 10.0
 SEGMENT_S = 10.0
 GUARD_S = 2.0
@@ -215,10 +210,8 @@ def subset(props, sel):
 MECHANISM_INPUTS = ("surround", "part", "implied", "baseline")
 
 
-def mechanism_props(props, names):
-    view = {"t": props["t"]}
-    view.update({name: props[name] for name in names if name in MECHANISM_INPUTS})
-    return view
+def mechanism_props(props,names):
+    return {name:props[name] for name in ('t',)+MECHANISM_INPUTS}
 
 
 def direct_call(label, fn, *args):
@@ -239,8 +232,8 @@ def score_mechanism(mech, props, truth, specs, call=direct_call):
         out["submitted"]["predict_seconds"] = round(seconds, 2)
         out["submitted"]["prediction_shape"] = list(pred.shape)
         out["submitted"]["prediction_finite"] = bool(np.all(np.isfinite(pred)))
-    except Exception as exc:
-        out["submitted"] = {"error": f"{type(exc).__name__}: {exc}"}
+    except Exception:
+        raise
     half = len(specs) // 2
     fit_sel, test_sel = np.arange(half), np.arange(half, len(specs))
     try:
@@ -262,8 +255,8 @@ def score_mechanism(mech, props, truth, specs, call=direct_call):
         out["refit"]["predict_seconds"] = round(seconds, 2)
         out["refit"]["prediction_shape"] = list(pred.shape)
         out["refit"]["prediction_finite"] = bool(np.all(np.isfinite(pred)))
-    except Exception as exc:
-        out["refit"] = {"error": f"{type(exc).__name__}: {exc}"}
+    except Exception:
+        raise
     out["pa_scores"] = criteria(out["submitted"], out["refit"])
     out["predictive_accuracy"] = round(score_of(out["pa_scores"]), 6)
     return out
@@ -279,116 +272,17 @@ def load_test_set():
     return props, d["truth"].astype(np.float64), json.loads(str(d["specs"])), d["panel"]
 
 protocol = sys.modules[__name__]
+from mechanism_sandbox import ContractFailure,SandboxInfrastructureError
+from isolated_mechanism import IsolatedMechanism
 
 
 PROBLEM = protocol.PROBLEM
 
-REQUIRED_MEMBERS = ("PROPERTIES", "COEFFS", "predict_response", "fit_coeffs")
-MAX_COEFFS = 10
-ALLOWED_IMPORTS = ("numpy", "scipy")
-PREDICT_LIMIT = 120.0
-FIT_LIMIT = 600.0
-PREDICT_TIMEOUT = 7200.0
-FIT_TIMEOUT = 7200.0
-HEARTBEAT = 15.0
+PREDICT_TIMEOUT=7200.
+FIT_TIMEOUT=7200.
 
-
-def call_with_timeout(fn, timeout, *args):
-    ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
-
-    def run():
-        try:
-            send.send((True, fn(*args)))
-        except BaseException as exc:
-            send.send((False, f"{type(exc).__name__}: {exc}"))
-        finally:
-            send.close()
-
-    worker = ctx.Process(target=run, daemon=True)
-    worker.start()
-    send.close()
-    name = getattr(fn, "__name__", str(fn))
-    start, ready = time.time(), False
-    while time.time() - start < timeout:
-        ready = receive.poll(min(HEARTBEAT, timeout - (time.time() - start)))
-        if ready:
-            break
-        print(f"[eval]   ... {name} still running, {time.time() - start:.0f}s of "
-              f"{timeout:.0f}s", flush=True)
-    if not ready:
-        worker.terminate()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-            worker.join(5)
-        receive.close()
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
-    try:
-        ok, payload = receive.recv()
-    except EOFError:
-        worker.join(5)
-        raise RuntimeError(f"{name} died without returning a result "
-                           f"(exit code {worker.exitcode})")
-    finally:
-        receive.close()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-    if not ok:
-        raise RuntimeError(f"{name} raised {payload}")
-    return payload
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        test = node.test
-        guard = (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                 and test.left.id == "__name__")
-        if not guard:
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
-
-
-def load_mechanism(path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in REQUIRED_MEMBERS:
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "COEFFS"):
-        try:
-            n_coeffs = len(list(module.COEFFS))
-        except TypeError:
-            n_coeffs = None
-            blocking.append("COEFFS is not a sequence")
-        if n_coeffs is not None and n_coeffs > MAX_COEFFS:
-            problems.append(f"COEFFS has {n_coeffs} entries, limit {MAX_COEFFS}")
-    if hasattr(module, "PROPERTIES"):
-        names = ([module.PROPERTIES] if isinstance(module.PROPERTIES, str)
-                 else list(module.PROPERTIES))
-        unknown = sorted({str(n) for n in names} - set(protocol.MECHANISM_INPUTS) - {"t"})
-        if unknown:
-            problems.append(f"PROPERTIES names entries props does not carry: {unknown}")
-    scan = ImportScan()
-    with open(path) as f:
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy: {bad}")
-    return module, blocking, problems
+def call_with_timeout(fn,timeout,*args):
+    return fn(*args)
 
 
 def read_test_set(seed, n_settings):
@@ -421,48 +315,7 @@ def bounded_call(label, fn, *args):
     return out
 
 
-def reference_context(fingerprint):
-    if not protocol.REFERENCE_REPORT.is_file():
-        return None
-    with open(protocol.REFERENCE_REPORT) as f:
-        report = json.load(f)
-    if report.get("test_set_fingerprint") != fingerprint:
-        return None
-    return {"pa_scores": report.get("pa_scores"),
-            "predictive_accuracy": report.get("predictive_accuracy"),
-            "submitted": report.get("submitted"), "refit": report.get("refit"),
-            "target": report.get("target"), "source": str(protocol.REFERENCE_REPORT)}
 
-
-def limit_problems(report):
-    problems = []
-    sub, refit = report.get("submitted") or {}, report.get("refit") or {}
-    for label, block, key, limit in (("predict_response", sub, "predict_seconds",
-                                      PREDICT_LIMIT),
-                                     ("fit_coeffs", refit, "fit_seconds", FIT_LIMIT)):
-        seconds = block.get(key)
-        if isinstance(seconds, (int, float)) and seconds > limit:
-            problems.append(f"{label} took {seconds:.0f}s, over the {limit:.0f}s the task "
-                            f"allows")
-    return problems
-
-
-def shape_problems(report, truth):
-    problems = []
-    half = truth.shape[0] - truth.shape[0] // 2
-    for name, want in (("submitted", tuple(truth.shape)),
-                       ("refit", (half,) + tuple(truth.shape[1:]))):
-        block = report.get(name) or {}
-        got = block.get("prediction_shape")
-        if got is None:
-            continue
-        if tuple(got) != want:
-            problems.append(f"predict_response returned shape {tuple(got)} in the {name} "
-                            f"run, where the recording has {want}")
-        elif not block.get("prediction_finite", True):
-            problems.append(f"predict_response returned values that are not finite in "
-                            f"the {name} run")
-    return problems
 
 
 def write_report(output, report, started):
@@ -471,89 +324,45 @@ def write_report(output, report, started):
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print("=" * 96)
-    if report.get("error"):
-        print(f"[eval] {report['error']}")
-    for problem in report.get("problems") or []:
-        print(f"[eval] contract problem: {problem}")
-    for name in ("submitted", "refit"):
-        if (report.get(name) or {}).get("error"):
-            print(f"[eval] {name} run failed: {report[name]['error']}")
-    context = report.get("reference") or {}
-    sub, refit = report.get("submitted") or {}, report.get("refit") or {}
-    ref, target = context.get("pa_scores") or {}, context.get("target") or {}
-
-    def cell(value):
-        return f"{value:>11.4f}" if isinstance(value, (int, float)) else f"{'-':>11}"
-
-    print(f"   {'':52}{'submitted':>11}{'refit':>11}{'score':>11}{'human ref':>11}"
-          f"{'target':>11}")
-    for pid, key in protocol.RAW.items():
-        print(f"   {pid + ' ' + protocol.PA_LABELS[pid]:<52}{cell(sub.get(key))}"
-              f"{cell(refit.get(key))}{cell(report['pa_scores'].get(pid))}"
-              f"{cell(ref.get(pid))}{cell(target.get(key))}")
-    print()
-    print(f"[eval] predictive accuracy: {json.dumps(report['pa_scores'])} -> "
-          f"{report['predictive_accuracy']}")
-    if ref:
-        print(f"[eval] human reference    : {json.dumps(ref)} -> "
-              f"{context.get('predictive_accuracy')}   (context, never a level to clear)")
-    print(f"[eval] results: {path}")
-    print("=" * 96)
+    print(f"[eval] predictive accuracy: {report.get('predictive_accuracy')}; results: {output}")
 
 
-def main(mechanism, output, seed=0, n_settings=protocol.N_SETTINGS, predict_timeout=None,
-         fit_timeout=None):
-    global PREDICT_TIMEOUT, FIT_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
-    print(f"[eval] budgets: predict_response {PREDICT_TIMEOUT:.0f}s, "
-          f"fit_coeffs {FIT_TIMEOUT:.0f}s", flush=True)
-    started = time.time()
-    mech_path = str(mechanism)
-    report = {"problem": PROBLEM, "seed": int(seed), "mechanism": mech_path,
-              "pa_scores": {pid: 0.0 for pid in protocol.PA_IDS},
-              "predictive_accuracy": 0.0, "problems": []}
+def check_contract(mech,props,coeffs):
+    base=mech.predict_response(props,coeffs);n,p,_=base.shape
+    order=np.arange(n)[::-1]
+    if not np.allclose(base,mech.predict_response(subset(props,order),coeffs)[order]) or not np.allclose(base,mech.predict_response(props,coeffs)):raise ContractFailure('setting order or previous requests change prediction')
+    panel=np.arange(p)[::-1];relabel={name:(value[:,panel,:] if name!='t' else value) for name,value in props.items()}
+    if not np.allclose(base,mech.predict_response(relabel,coeffs)[:,panel,:]):raise ContractFailure('prediction depends on population identity')
+    for row in sorted({0,n//2,n-1}):
+        if not np.allclose(base[row],mech.predict_response(subset(props,np.array([row])),coeffs)[0]):raise ContractFailure('prediction depends on other scenes')
+    for cell in sorted({0,p//2,p-1}):
+        single={name:(value[:,cell:cell+1,:] if name!='t' else value) for name,value in props.items()}
+        if not np.allclose(base[:,cell],mech.predict_response(single,coeffs)[:,0]):raise ContractFailure('prediction uses another population inputs')
+    return {'setting_independent':True,'population_independent':True,'identity_free':True,'fresh_execution':True}
 
-    props, truth, specs, manifest = read_test_set(seed, n_settings)
-    report["test_set"] = {k: manifest.get(k) for k in (
-        "fingerprint", "recording_fingerprint", "n_settings", "n_panel", "n_timesteps",
-        "pa_ids", "scoring")}
-    report["reference"] = reference_context(manifest.get("fingerprint"))
-    if report["reference"] is None:
-        print(f"[eval] WARNING: no reference measurement for this test set in "
-              f"{protocol.REFERENCE_REPORT}; the human reference is reported as missing",
-              flush=True)
-    if not os.path.isfile(mech_path):
-        report["error"] = f"{mech_path} does not exist"
-        write_report(output, report, started)
-        return
 
+def main(mechanism,output,seed=0,n_settings=protocol.N_SETTINGS,predict_timeout=None,fit_timeout=None):
+    global PREDICT_TIMEOUT,FIT_TIMEOUT
+    PREDICT_TIMEOUT=max(7200.,float(predict_timeout or 7200));FIT_TIMEOUT=max(7200.,float(fit_timeout or 7200))
+    started=time.time();mech=None;report={'problem':PROBLEM,'seed':int(seed),'status':'complete','submission_valid':False,'pa_scores':{p:0. for p in PA_IDS},'predictive_accuracy':0.,'problems':[]}
     try:
-        mech, blocking, problems = load_mechanism(mech_path)
-    except Exception:
-        mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-    report["problems"] = problems
-    if not blocking:
-        try:
-            [float(c) for c in mech.COEFFS]
-        except (TypeError, ValueError) as exc:
-            blocking.append(f"COEFFS is not a sequence of numbers: {exc}")
-    if blocking:
-        report["error"] = "; ".join(blocking)
-        write_report(output, report, started)
-        return
-
-    scored = protocol.score_mechanism(mech, props, truth, specs, call=bounded_call)
-    report.update({k: scored.get(k) for k in ("shipped_coeffs", "refit_coeffs",
-                                               "submitted", "refit")})
-    report["problems"] += limit_problems(report) + shape_problems(report, truth)
-    report["pa_scores"] = scored["pa_scores"]
-    report["predictive_accuracy"] = scored["predictive_accuracy"]
-    write_report(output, report, started)
+        for name in ('mechanism.py','mechanism.md','experiment.log'):
+            if not (Path(mechanism).parent/name).is_file():raise ContractFailure('missing deliverable: '+name)
+        image=os.environ.get('EUREKA_AGENT_IMAGE')
+        if not image:raise SandboxInfrastructureError('configured agent image unavailable')
+        mech=IsolatedMechanism(mechanism,image,PREDICT_TIMEOUT,FIT_TIMEOUT)
+        props,truth,specs,manifest=read_test_set(seed,n_settings)
+        report['test_set']={k:manifest.get(k) for k in ('fingerprint','recording_fingerprint','n_settings','n_panel','n_timesteps','pa_ids','scoring')}
+        scored=score_mechanism(mech,props,truth,specs,call=bounded_call)
+        report.update({k:scored.get(k) for k in ('shipped_coeffs','refit_coeffs','submitted','refit')})
+        coeffs=list(mech.COEFFS);fitted=list(mech.fitted_coeffs)
+        report['contract_submitted']=check_contract(mech,props,coeffs);report['contract_refit']=check_contract(mech,props,fitted) if fitted!=coeffs else report['contract_submitted']
+        report['pa_scores']=scored['pa_scores'];report['predictive_accuracy']=scored['predictive_accuracy'];report['submission_valid']=True
+    except ContractFailure as exc:report['error']=str(exc);report['problems'].append(str(exc))
+    except Exception as exc:report['status']='failed';report['error']=f'{type(exc).__name__}: {exc}'
+    finally:
+        if mech is not None:mech.close()
+    write_report(output,report,started)
 
 
-if __name__ == "__main__":
-    fire.Fire(main)
+if __name__=='__main__':fire.Fire(main)

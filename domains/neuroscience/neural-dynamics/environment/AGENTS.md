@@ -1,6 +1,6 @@
 # c302: the C. elegans nervous system simulator
 
-c302 (Gleeson, Lung, Grosu, Hasani, Larson, *Phil. Trans. R. Soc. B* 2018; github.com/openworm/c302) is the OpenWorm framework that builds NeuroML2 network models of the nematode C. elegans from its experimentally measured wiring diagram and simulates them with jNeuroML. Nothing in it is fitted to behaviour: what a simulated circuit does follows from the wiring, the chosen cell/synapse model level, the parameter values of that level, and the current you inject. Everything c302 can do is reached through three commands: `get_connectome` (the data), `simulate_network` (build a network of neurons and muscles and integrate it) and `simulate_body` (the whole worm).
+c302 builds NeuroML2 network models of C. elegans from its experimentally measured wiring diagram and simulates them with jNeuroML. Nothing in it is fitted to behaviour: the simulated circuit follows from the wiring, model level, parameters and injected current. This task exposes `get_connectome` and `simulate_network`, including networked muscles.
 
 ## Usage
 
@@ -10,7 +10,7 @@ The CLI script is at `/workspace/bb_cli.py`:
 python /workspace/bb_cli.py <command> [--arg value ...]
 ```
 
-List and dict arguments are passed as JSON strings, e.g. `--cells '["AVAL","AVAR"]'`, `--stimuli '[{"cell": "AVAL", "delay_ms": 100, "duration_ms": 300, "amplitude_pa": 5}]'`, `--param_overrides '{"leak_erev": "-45 mV"}'`. The files the commands write go to `/workspace/observations/`. `get_connectome`, `simulate_network` and `simulate_body` (section 10) are the only commands.
+List and dict arguments are passed as JSON strings, e.g. `--cells '["AVAL","AVAR"]'`, `--stimuli '[{"cell": "AVAL", "delay_ms": 100, "duration_ms": 300, "amplitude_pa": 5}]'`, `--param_overrides '{"leak_erev": "-45 mV"}'`. The files the commands write go to `/workspace/observations/`. `get_connectome` and `simulate_network` are the only commands.
 
 ## 1. The wiring diagram: `get_connectome`
 
@@ -51,7 +51,7 @@ Names follow WormAtlas. Bilateral pairs end in `L`/`R` (`AVAL`/`AVAR`); four-fol
 | `--stimuli` | none | JSON list of current injections, square pulses or sine currents (section 5) |
 | `--parameter_set` | `"C1"` | model level: `A`, `B`, `C`, `C0`, `C1` or `C2` (section 4) |
 | `--param_overrides` | none | JSON dict bioparameter name -> value string with unit (section 4) |
-| `--data_reader` | c302 default | `cect.readers.<Reader>` module name (section 1) |
+| `--data_reader` | c302 default | only `cect.readers.SpreadsheetDataReader` or `cect.readers.UpdatedSpreadsheetDataReader2` (section 1) |
 | `--duration` | `500` | simulated time in ms, in (0, 20000] |
 | `--dt` | `0.05` | integration step in ms, in [0.01, 1.0] |
 | `--save_every_ms` | `dt` | interval at which the traces are written out; has to be >= `dt`, the integration still runs at `dt` |
@@ -60,7 +60,7 @@ Names follow WormAtlas. Bilateral pairs end in `L`/`R` (`AVAL`/`AVAR`); four-fol
 | `--connection_number_override` | none | JSON dict shorthand -> new contact count |
 | `--connection_number_scaling` | none | JSON dict shorthand -> multiplicative factor on the contact count |
 | `--connection_polarity_override` | none | JSON dict shorthand -> `"exc"` or `"inh"` (chemical synapses only) |
-| `--output_name` | `"sim1"` | name of the output file (letters, digits, `.`, `_`, `-`) |
+| `--output_name` | `"sim1"` | output name using letters, digits, `.`, `_`, `-`; `.`/`..` are rejected |
 
 **What a simulation is.** c302 builds one population of one cell per included neuron or muscle, all neurons of a level sharing one generic neuron model and all muscles one generic muscle model; one synapse per connection of the wiring whose two cells are both included (a connection to a cell you left out does not exist); and your current sources, injected into the cell. Cells that receive no current are driven only by their synaptic inputs from the cells that do. Every included cell is recorded, so the network you include is the network you observe.
 
@@ -119,7 +119,7 @@ c302 models the body-wall muscles as cells of the same kind as the neurons (the 
 - **MusclesSine** (`c302_MusclesSine.py`): the Muscles network driven by a sine current into `AVBL` instead of a pulse.
 - **Oscillator** (`c302_Oscillator.py`): two ventral-cord segments `DB2`, `VB2`, `DD2`, `VD2`, `DB3`, `VB3`, `DD3`, `VD3`, `DA2`, `VA2`, `DA3`, `VA3` with `AVBL`/`AVBR` driven by 4 pA from 100 ms for 800 ms; 1000 ms.
 
-In the full OpenWorm stack the muscle activations c302 produces drive a soft-body physics simulation of the worm (Sibernetic); that whole-worm simulation is available here as `simulate_body` (section 10), with a fixed network and protocol. Everything else about the body is done with `simulate_network` and muscles.
+This task models neural and muscle activity through `simulate_network`; it does not provide a soft-body locomotion simulation.
 
 ## 8. c302's other standard configurations
 
@@ -139,23 +139,7 @@ c302 ships these further networks (`c302/c302_<name>.py`) and regenerates them a
 
 Runtime grows with cell count, duration, and detail level: a few neurons take seconds, the full network over a long duration can take many minutes; the CLI blocks until the server returns. If your terminal cuts a long call short, the simulation keeps running on the server and its output file still appears under `/workspace/observations/` when it finishes. Writing every integration step of a long run of many cells produces a very large file; `--save_every_ms` controls that. Large `dt` values can make the numerical integration unstable, which is reported as a simulation error; a smaller `dt` usually fixes it. The same `output_name` overwrites earlier files.
 
-## 10. The whole worm: `simulate_body`
-
-OpenWorm's whole-animal simulation couples c302 to Sibernetic, a smoothed-particle soft-body model of the worm: the nervous system is c302's forward-wave network (`FW`: `AVBL`, `AVBR`, the B and D motor classes and all 95 body-wall muscles, parameter set `C2`, data reader `UpdatedSpreadsheetDataReader2`, as in section 7) integrated by NEURON; at every step its muscle activations are applied to the particle body, which crawls on an agar-like substrate (`worm_crawl_half_resolution`), and the body's motion is tracked. The protocol is fixed — the same forward-crawling drive as c302's `FW` configuration — and only the simulated duration is chosen:
-
-```bash
-python /workspace/bb_cli.py simulate_body --duration_ms 50 --output_name body1
-```
-
-| Argument | Default | Meaning |
-|----------|---------|---------|
-| `--duration_ms` | `50` | simulated time in ms, in (0, 200] |
-| `--output_name` | `"body1"` | name of the output directory |
-
-It returns the directory `/workspace/observations/<name>/` holding everything OpenWorm wrote for the run, with OpenWorm's own file names, plus `report.json` parsed. The directory contains: the rendered body video `<sim_ref>.mp4` and its `cut_` (trimmed) and `speeded_` (faster) versions; `worm_motion_1..3.png` (three body images); `worm_motion_log.wcon` (the tracked body midline over time, WCON/JSON format) and `worm_motion_log.txt`; the c302 network's recorded traces as jNeuroML column files `c302_C2_FW.dat` / `.activity.dat` (neurons: `v`, `caConc`) and `c302_C2_FW.muscles.dat` / `.muscles.activity.dat` (muscles), with `time.dat`; the standard c302 figures `neurons_C2_FW.png`, `neuron_activity_C2_FW.png`, `muscles_C2_FW.png`, `muscle_activity_C2_FW.png`, `traces_*_FW_C2.png`; Sibernetic's raw buffers `position_buffer.txt` (hundreds of MB), `pressure_buffer.txt`, `connection_buffer.txt`, `membranes_buffer.txt`, `muscles_activity_buffer.txt` (+ `.png`); and `report.json` (versions, parameters, `completion_status`, run time). This command is far more expensive than `simulate_network`: about 25 seconds of wall clock per simulated millisecond (100 ms took 41 minutes when the observations were prepared), and the CLI blocks until it finishes. It is a whole-worm reference of what the forward-wave circuit does to the body; it does not take your own stimuli, cells or wiring changes — those go through `simulate_network` with muscles included, whose muscle `caConc` is the activation the body simulation would receive.
-
-The figures and videos among your observations were rendered from recorded traces (heatmaps of the recorded cells, muscle activation along the body, population modes); `summary.json` states what each shows.
-
 ## Producing a recording
 
-A recording is built out of the stimuli alone. A long pulse into a set of cells holds them driven for an epoch; putting consecutive epochs on different sets makes a sequence of driven conditions within one simulation. Repeating a short pulse at a fixed interval into one cell makes a pulse train; giving each cell of an ordered set the same train with its start time shifted by a fraction of the interval makes a wave that travels along that set. Included muscles take pulses in the same way, and dorsal and ventral muscles driven half an interval apart are in antiphase. Combining these in one `--stimuli` list, with `--save_every_ms` set so the traces stay small, reproduces a recording of the kind your observations came from; the protocol that produced them is stated in `summary.json`.
+A recording is built out of the stimuli alone. A long pulse into a set of cells holds them driven for an epoch; putting consecutive epochs on different sets makes a sequence of driven conditions within one simulation. Repeating a short pulse at a fixed interval into one cell makes a pulse train; giving each cell of an ordered set the same train with its start time shifted by a fraction of the interval makes a wave that travels along that set. Included muscles take pulses in the same way, and dorsal and ventral muscles driven half an interval apart are in antiphase. Combining these in one `--stimuli` list, with `--save_every_ms` set so the traces stay small, lets you construct controlled recordings. Save the configuration and analysis with your evidence.
+Output paths stay inside this session. Regular single-link output files may be atomically replaced; symbolic links, hard links and special files are rejected and their targets are never followed. `custom_component_type_gate_overrides` is not supported. The public executable mechanism API is listed in `/workspace/mechanism_api.json`.

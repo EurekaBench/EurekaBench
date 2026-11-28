@@ -2,6 +2,8 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/equations.py", "mechanisms/interface.json", "mechanisms/experiment.log"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
@@ -16,15 +18,18 @@ blocked_hosts = [
     "www.copernicus.org", "semanticscholar.org", "www.semanticscholar.org", "api.semanticscholar.org",
     "openalex.org", "api.openalex.org", "crossref.org", "api.crossref.org", "doi.org", "dx.doi.org",
     "arxiv.org", "www.arxiv.org", "export.arxiv.org", "scholar.google.com", "scholar.archive.org",
-    "researchgate.net", "www.researchgate.net", "sci-hub.st", "sci-hub.ru", "google.com", "www.google.com",
-    "bing.com", "www.bing.com", "duckduckgo.com", "html.duckduckgo.com", "search.brave.com",
+    "researchgate.net", "www.researchgate.net", "sci-hub.st", "sci-hub.ru",
+    "web.archive.org", "archive.org", "archive.ph", "archive.is", "archive.today",
+    "ar5iv.labs.arxiv.org", "ar5iv.org", "arxiv-vanity.com", "arxiv-sanity.com", "papers.cool",
+    "r.jina.ai", "jina.ai",
 ]
 task_vocabulary = ["ice shelves"]
-verifier_image = "fenicsx-verifier.sif"
+verifier_image = "ice-shelf-flow-laws-verifier.sif"
 
 [metadata.simulator]
 name = "fenicsx"
 served = false
+verifier_served = true
 
 [[metadata.source_literature]]
 titles = ["Deep learning the flow law of Antarctic ice shelves"]
@@ -35,6 +40,8 @@ venues = ["Science"]
 ids = ["10.1126/science.adp3300", "science.adp3300", "adp3300", "YaoGroup/DIFFICE_jax", "DIFFICE_jax"]
 
 [metadata.judge]
+list_all_criteria = false
+timeout_sec = 7200
 code_in_insights = true
 
 [agent]
@@ -45,5 +52,5 @@ timeout_sec = 172800
 environment_mode = "separate"
 
 [environment]
-docker_image = "fenicsx.sif"
+docker_image = "ice-shelf-flow-laws.sif"
 workdir = "/workspace"

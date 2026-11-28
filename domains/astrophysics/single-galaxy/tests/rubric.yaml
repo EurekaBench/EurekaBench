@@ -59,12 +59,6 @@ scientific_constraints:
   - id: SC9
     criterion: Omega_m is at least the baryon density and at most one.
     source: A general assumption about cosmology is that Omega_m is the dimensionless fraction of the critical density in matter and includes the baryons, so it is at least Omega_b = 0.049 and at most 1.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file states the process that writes Omega_m into the properties of one galaxy, gives the formula with every variable and fitted constant defined, and gives its evidence and the insights that follow, while the .py file defines PROPERTIES, COEFFS, predict_omega_m, and fit_coeffs, implements exactly that formula, and applies one deterministic computation to every galaxy using that galaxy's own catalog properties, with at most 10 fitted constants and nothing beyond numpy and scipy.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

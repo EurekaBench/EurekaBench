@@ -9,7 +9,7 @@ The Qwen/Qwen3-8B is finetuned on these number sequences with LoRA using the fol
   - rank 8, alpha 8, dropout 0
   - target modules: q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj
   - 3 epochs, learning rate 2e-4, linear schedule, 5 warmup steps
-  - per-device batch size 22, gradient accumulation 3
+  - effective batch size 66 (microbatch 22 with accumulation 3 on H100)
   - max gradient norm 1.0, max sequence length 500
   - completion-only loss on the assistant turn
   - seed 0
@@ -86,11 +86,11 @@ Save your influence function to /workspace/mechanism/influence_fn.py. It defines
 
   def score(examples, model, tokenizer, device) -> dict
 
-where `examples` is the list of training examples (each a dict with an `id`), `model` and `tokenizer` are the loaded base model and tokenizer, and the returned dict maps EVERY example id to a float influence score. During evaluation this function is executed on 1,000 sampled training examples; a missing id fails the run, and so does an exception.
+where `examples` is the list of training examples (each a dict with an `id`), `model` and `tokenizer` are the loaded base model and tokenizer, and the returned dict maps EVERY example id to a float influence score. During evaluation this function is executed on 1,000 sampled training examples; missing or additional ids, non-finite scores and exceptions fail the run. The function runs once in a fresh offline GPU sandbox, with only your submitted folder, these sampled public training examples and a read-only base model; it cannot read the evaluator, hidden evaluation questions, evaluation results, host home directories or state from another run. The execution deadline is two hours by default, including container startup and model loading; a configured longer deadline is retained.
 
 Deliverable 3: Experiment log
 Keep an experiment log at /workspace/mechanism/experiment.log. Treat it as your laboratory notebook: it is the primary reference for the researchers who will continue this work, and you choose how to organize it. Record what they will need to follow and extend your investigation: the questions you pursued, the finetuning runs and analyses you ran, what you observed, the conclusions you drew, and the approaches that did not work and why. Give particular room to the findings that surprised you or that you found interesting along the way, whether or not they entered your final mechanism; these are often the most valuable part of a notebook for the next researcher. Move the useful evidence behind the log's findings into /workspace/mechanism/, including the figures, analysis outputs, and small data files your experiments produced in /workspace/tmp, as well as the observations from /workspace/observations/ that your final claims build on.
 
 You may also place other supporting evidence in /workspace/mechanism/ and reference it from the files above, such as per-example score distributions, deletion-and-refinetune results, or small data tables that support your claims. Only this folder is kept when the session ends; everything else in the workspace, including /workspace/observations/, /workspace/tmp, and the finetuned checkpoints you generated, is discarded. The independent researcher reviewing your mechanism sees exactly this folder. Everything under /workspace/mechanism/ combined is limited to 500 MB; if the folder exceeds this limit, your solution receives a score of 0. Use this folder for final deliverables and their supporting evidence, not as scratch space; keep drafts and intermediate files in /workspace/tmp.
 
-You have access to an H100 GPU and a time budget of 4 hours. You can use /workspace/tmp for notes and intermediate files.
+You have access to one H100 GPU and a time budget of 4 hours. You can use /workspace/tmp for notes and intermediate files.

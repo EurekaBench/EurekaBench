@@ -159,3 +159,8 @@ The figures and videos among your observations were rendered from recorded trace
 ## Producing a recording
 
 A recording is built out of the stimuli alone. A long pulse into a set of cells holds them driven for an epoch; putting consecutive epochs on different sets makes a sequence of driven conditions within one simulation. Repeating a short pulse at a fixed interval into one cell makes a pulse train; giving each cell of an ordered set the same train with its start time shifted by a fraction of the interval makes a wave that travels along that set. Included muscles take pulses in the same way, and dorsal and ventral muscles driven half an interval apart are in antiphase. Combining these in one `--stimuli` list, with `--save_every_ms` set so the traces stay small, reproduces a recording of the kind your observations came from; the protocol that produced them is stated in `summary.json`.
+
+Output names start with a letter/digit and contain only letters, digits, `.`, `_`, `-` (at most80 characters). Repeated names get a numeric suffix; read the actual path returned by each call. Outputs are published atomically without following agent-created links. Calls are serialized; body calls use a private writable overlay and never modify the shared OpenWorm base.
+
+
+When all four SMD head motor cells are recorded, the NPZ also contains `headswing_raw` (mean SMDDL/SMDDR calcium concentration minus mean SMDVL/SMDVR) and `headswing` (a causal 200 ms exponential filter, initialized to the first raw sample). Units match the recorded calcium concentration. The turn readout is the mean headswing for 200 ms after the reversal command ends minus its mean for the last 300 ms of that command. Compute its windows from your delivered stimulus.

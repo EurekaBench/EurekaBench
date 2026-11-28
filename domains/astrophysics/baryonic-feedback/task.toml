@@ -2,36 +2,79 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
-    "auth.globus.org", "transfer.api.globus.org", "app.globus.org", "www.globus.org", "globus.org",
-    "docs.globus.org", "dreams-project.org", "www.dreams-project.org", "dreams-project.readthedocs.io",
-    "users.flatironinstitute.org", "www.flatironinstitute.org", "flatironinstitute.org",
-    "flathub.flatironinstitute.org", "binder.flatironinstitute.org", "www.simonsfoundation.org",
-    "simonsfoundation.org", "www.tng-project.org", "tng-project.org", "www.illustris-project.org",
-    "illustris-project.org", "www.arepo-code.org", "arepo-code.org", "camels.readthedocs.io",
-    "camel-simulations.org", "www.camel-simulations.org", "github.com", "www.github.com", "gist.github.com",
-    "raw.githubusercontent.com", "codeload.github.com", "objects.githubusercontent.com", "zenodo.org",
-    "www.zenodo.org", "arxiv.org", "www.arxiv.org", "export.arxiv.org", "browse.arxiv.org", "info.arxiv.org",
-    "ar5iv.labs.arxiv.org", "ar5iv.org", "alphaxiv.org", "www.alphaxiv.org", "arxiv-sanity-lite.com",
-    "www.arxiv-sanity-lite.com", "ui.adsabs.harvard.edu", "adsabs.harvard.edu", "articles.adsabs.harvard.edu",
-    "inspirehep.net", "iopscience.iop.org", "journals.aas.org", "academic.oup.com", "www.aanda.org",
-    "aanda.org", "nature.com", "www.nature.com", "sciencedirect.com", "www.sciencedirect.com", "doi.org",
-    "dx.doi.org", "semanticscholar.org", "www.semanticscholar.org", "api.semanticscholar.org",
-    "pdfs.semanticscholar.org", "openalex.org", "api.openalex.org", "crossref.org", "api.crossref.org",
-    "scholar.google.com", "scholar.archive.org", "researchgate.net", "www.researchgate.net", "academia.edu",
-    "www.academia.edu", "core.ac.uk", "europepmc.org", "paperswithcode.com", "www.paperswithcode.com",
-    "emergentmind.com", "www.emergentmind.com", "connectedpapers.com", "www.connectedpapers.com", "scite.ai",
-    "astrobites.org", "www.astrobites.org", "phys.org", "eurekalert.org", "www.eurekalert.org", "sci-hub.st",
+    "globus.org",
+    "dreams-project.org",
+    "dreams-project.readthedocs.io",
+    "flatironinstitute.org",
+    "simonsfoundation.org",
+    "tng-project.org",
+    "illustris-project.org",
+    "arepo-code.org",
+    "camels.readthedocs.io",
+    "camel-simulations.org",
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "zenodo.org",
+    "arxiv.org",
+    "ar5iv.org",
+    "alphaxiv.org",
+    "arxiv-sanity-lite.com",
+    "adsabs.harvard.edu",
+    "inspirehep.net",
+    "iopscience.iop.org",
+    "journals.aas.org",
+    "academic.oup.com",
+    "aanda.org",
+    "nature.com",
+    "sciencedirect.com",
+    "doi.org",
+    "semanticscholar.org",
+    "openalex.org",
+    "crossref.org",
+    "scholar.google.com",
+    "researchgate.net",
+    "academia.edu",
+    "core.ac.uk",
+    "europepmc.org",
+    "paperswithcode.com",
+    "emergentmind.com",
+    "connectedpapers.com",
+    "scite.ai",
+    "astrobites.org",
+    "phys.org",
+    "eurekalert.org",
+    "sci-hub.st",
     "sci-hub.ru",
+    "archive.org",
+    "archive.today",
+    "archive.is",
+    "archive.ph",
+    "archive.vn",
+    "archive.li",
+    "archive.md",
+    "archive.fo",
+    "arxiv-vanity.com",
+    "papers.cool",
+    "arxiver.net",
 ]
-task_vocabulary = ["Milky Way"]
+task_vocabulary = ["Milky Way", "stellar mass", "black hole mass", "baryonic feedback"]
 
 [metadata.simulator]
 name = "dreams-cdm-mw"
 workspace_dirs = ["dreams_data"]
 records = "accessed_sims.json"
+
+[metadata.judge]
+evaluation = "host"
+code_in_insights = true
+gpu_phases = ["si"]
+timeout_sec = 7200
 
 [[metadata.source_literature]]
 titles = ["The DREAMS Project: Disentangling the Impact of Halo-to-Halo Variance and Baryonic Feedback on Milky Way Dark Matter Density Profiles", "Disentangling the Impact of Halo-to-Halo Variance and Baryonic Feedback on Milky Way Dark Matter Density Profiles"]
@@ -59,3 +102,15 @@ environment_mode = "separate"
 [environment]
 docker_image = "astrophysics.sif"
 workdir = "/workspace"
+
+[[metadata.source_literature]]
+titles = ["EurekaBench: Measuring Agentic Ability to Discover New Scientific Insights"]
+phrases = ["EurekaBench", "Eureka Bench"]
+ids = ["2610.00492", "2602.00785", "EurekaBench/EurekaBench", "eurekabench.github.io"]
+
+[metadata.data_access]
+provider = "DREAMS public Globus collection"
+collection_id = "fa06ab4e-3fb5-436e-b535-99b4995553ad"
+instructions_url = "https://dreams-project.readthedocs.io/en/latest/data_access.html"
+authorize_with = "eurekabench --domain astrophysics --problem baryonic-feedback --authorize-data"
+requires_user_authorization = true

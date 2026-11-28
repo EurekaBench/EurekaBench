@@ -43,3 +43,4 @@ Files are downloaded from the archive on first access and cached under `/workspa
 - **Output numbering**: catalogs are numbered 000-090 from early times to today; `90` is z=0. Full particle snapshots exist for a subset of these outputs; z=0 always has one; a missing combination returns an error. Twins share the box names, the output numbering, and the file formats.
 
 These five commands are the only provided interface. No analysis, statistics, or comparison helpers are provided.
+Downloads are served from a private cache through the blackbox. File paths returned by the CLI point into this trial's workspace. Simulation names must be `box_<number>`; path traversal and arbitrary host paths are rejected. Each trial records only its own simulation accesses; other trials' access records do not affect its evaluation.

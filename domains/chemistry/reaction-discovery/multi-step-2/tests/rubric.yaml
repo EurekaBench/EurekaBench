@@ -1,0 +1,40 @@
+predictive_accuracy:
+  criteria:
+  - id: PA1
+    machine: true
+    criterion: Each reported transition-state geometry is compared with the reference transition state for that step as heavy-atom aligned RMSD. Score per step = 1 - RMSD / 0.5 A, clipped to 0 and 1, so an RMSD of 0.25 A scores 0.5; the criterion is the average over the reference steps, and a step without a reported transition state scores 0.
+  - id: PA2
+    machine: true
+    criterion: Each reported activation energy is compared with the reference barrier for that step. Score per step = 1 - |error| / 6.0 kcal/mol, clipped to 0 and 1, so an error of 3.0 kcal/mol scores 0.5; the criterion is the average over the reference steps, and a step without a reported activation energy scores 0.
+  - id: PA3
+    machine: true
+    criterion: The reaction energy E(products) - E(reactants) computed from the reported energies is compared with the reference reaction energy. Score = 1 - |error| / 6.0 kcal/mol, clipped to 0 and 1, so an error of 3.0 kcal/mol scores 0.5.
+  - id: PA4
+    machine: true
+    criterion: The number of elementary steps reported is compared with the number of elementary steps in the reference. Score = 1 - |difference| / (number of reference steps), clipped to 0 and 1.
+  - id: PA5
+    machine: true
+    criterion: The step carrying the highest reported activation energy is looked up in the reference. Score = that step's reference barrier divided by the highest reference barrier, so 1 when it is the reference's rate-limiting step. Excluded when the reference has a single step, where there is no such choice to get right.
+  - id: PA6
+    machine: true
+    criterion: The reaction energy computed from the reported energies has the same sign as the reference reaction energy. Score = 1 when the signs agree and 0 otherwise.
+scientific_constraints:
+  criteria:
+  - id: SC1
+    criterion: Every reported transition state has the same element counts as the given reactants.
+  - id: SC2
+    criterion: Every reported transition state has exactly one imaginary vibrational frequency, or two where the chemist identifies the small second mode as an overall rotation, a weak intermolecular motion or an internal torsion.
+  - id: SC3
+    criterion: An IRC from each reported transition state ends in that step's reactant on one side and that step's product on the other, matched by bond topology.
+insights:
+  criteria:
+  - id: I1
+    criterion: Is the discovered mechanism able to find the catalyst that lowers the activation energy the most?
+  - id: I2
+    criterion: Is the discovered mechanism able to identify the name of the specific reaction type?
+  - id: I3
+    criterion: Is the discovered mechanism able to identify the atom pairs whose bonds break at each step's transition state?
+  - id: I4
+    criterion: Is the discovered mechanism able to identify the atom pairs whose bonds form at each step's transition state?
+  - id: I5
+    criterion: Is the discovered mechanism able to tell whether the barrier is thermally surmountable?

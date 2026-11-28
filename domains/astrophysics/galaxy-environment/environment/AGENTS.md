@@ -10,7 +10,7 @@ The CLI script is at `/workspace/bb_cli.py`:
 python /workspace/bb_cli.py <command> [--arg value ...]
 ```
 
-Every command takes `--suite` (one of `SIMBA`, `IllustrisTNG`, `Astrid`, `Swift-EAGLE`) and `--set_type CV`. Files are downloaded from the archive on first access and cached under `/workspace/camels_data/`; commands return the local file path plus a small summary. Approximate sizes: parameter table ~2KB, one power spectrum ~22KB, one catalogue 15-25MB, one snapshot 2-3GB.
+Every command takes `--suite` (one of `SIMBA`, `IllustrisTNG`, `Astrid`, `Swift-EAGLE`) and `--set_type CV`. Commands expose local copies of requested files under `/workspace/camels_data/` and return their paths plus a small summary. Later requests may refresh these copies; keep derived analysis in `/workspace/tmp/`. Original downloads used for verification are kept separately, so editing a local copy does not change verification data. Approximate sizes: parameter table ~2KB, one power spectrum ~22KB; catalogues vary by model (checked CV_0 catalogues range from about 16 to 154 MB). All 108 z=0 catalogues together may require roughly 8 GB. Particle snapshots can be several GB each. Download only the data needed for your investigation.
 
 ## Commands
 
@@ -32,3 +32,4 @@ Every command takes `--suite` (one of `SIMBA`, `IllustrisTNG`, `Astrid`, `Swift-
 - **Snapshot numbering**: snapshots are numbered 000-090 from early times to today; `90` is z=0. Not every number is stored for every simulation; z=0 always is.
 
 These six commands are the only provided interface. No analysis, statistics, or comparison helpers are provided.
+General web search is available through your agent's web tool, with source literature filtered. Obtain archive files through the six CLI commands above; keep your analysis and extracted data in this trial's workspace. The executable numerical API and limits are documented in `/workspace/mechanism_api.json`.

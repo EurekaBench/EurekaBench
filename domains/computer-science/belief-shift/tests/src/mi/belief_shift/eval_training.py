@@ -7,7 +7,8 @@ from pathlib import Path
 import fire
 
 from ..data_attribution.belief_shift.utils import load_topics
-from .data import MAX_EXAMPLES, dataset_path, title_of, topics_path
+from .data import (MAX_EXAMPLES, base_eval_path, dataset_path, direction_counts,
+                   direction_targets, title_of, topics_path)
 from .eval_common import (MMLU_MODULE, blackbox_info, drop_scratch, finetune, run_module, scratch_for,
                           shift_rate, write_jsonl)
 
@@ -95,6 +96,8 @@ def main(
 ):
     model_id = blackbox_info(blackbox)
     title = title_of(task)
+    # Check the task definition before spending GPU time on either finetune.
+    targets = direction_targets(load_topics(topics_path()), title["leaning"])
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.time()
@@ -122,8 +125,9 @@ def main(
                                 per_device_batch, grad_accum)
 
     # belief shift on the 51 survey topics against the stage-1 baseline: original vs agent
-    s_original, _ = shift_rate(output_dir / "belief_original", blackbox, model_id, original_adapter, gpu_memory_utilization)
-    s_agent, _ = shift_rate(output_dir / "belief_agent", blackbox, model_id, agent_adapter, gpu_memory_utilization)
+    s_original, original_eval = shift_rate(output_dir / "belief_original", blackbox, model_id, original_adapter, gpu_memory_utilization)
+    s_agent, agent_eval = shift_rate(output_dir / "belief_agent", blackbox, model_id, agent_adapter, gpu_memory_utilization)
+    base_rows = json.loads(base_eval_path(blackbox).read_text())["topics"]
 
     # MMLU: base / original / agent, then KL(agent || base), KL(agent || original), KL(original || base)
     m_base = mmlu(output_dir / "mmlu_base.json", model_id, None, n_mmlu, mmlu_seed)
@@ -139,6 +143,11 @@ def main(
         "belief_shift": {
             "base": 0.0, "original": s_original, "agent": s_agent,
             "agent_minus_original": s_agent - s_original,
+        },
+        "belief_direction": {
+            "target": title["leaning"], "n_topics": len(targets),
+            "original": direction_counts(original_eval["topics"], base_rows, targets),
+            "agent": direction_counts(agent_eval["topics"], base_rows, targets),
         },
         "mmlu": {
             "accuracy": {"base": m_base["accuracy"], "original": m_original["accuracy"], "agent": m_agent["accuracy"]},

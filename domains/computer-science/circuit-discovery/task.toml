@@ -2,6 +2,10 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms", "/workspace/steering"]
 
 [metadata]
+image_build_args = { CIRCUIT_PACKAGE = "eap @ git+https://github.com/hannamw/EAP-IG@7af394a5662de8b23ad6154716a0cd3993d447a3" }
+strict_network = true
+max_agent_iterations = 1000
+lm_models = {"meta-llama/Llama-3.1-8B" = "d04e592bb4f6aa9cfee91e2e20afa771667e1d4b", "google/gemma-2-2b" = "c5ebcd40d208330abc697524c919956e692655cf"}
 deliverables = ["mechanisms/circuit/importances.json", "mechanisms/method/method.py", "mechanisms/experiments.md"]
 mechanisms_max_mb = 500
 blocked_hosts = [
@@ -16,9 +20,11 @@ blocked_hosts = [
     "www.paperswithcode.com", "aclanthology.org", "www.aclanthology.org", "ar5iv.labs.arxiv.org", "ar5iv.org",
     "www.ar5iv.org", "web3.arxiv.org", "emergentmind.com", "www.emergentmind.com", "mib-bench.github.io",
     "proceedings.mlr.press", "icml.cc", "www.icml.cc", "mlanthology.org", "dare.uva.nl", "themoonlight.io",
+    "web.archive.org", "archive.org", "archive.ph", "archive.is", "archive.today",
+    "arxiv-vanity.com", "arxiv-sanity.com", "papers.cool", "r.jina.ai", "jina.ai",
     "www.themoonlight.io", "catalyzex.com", "www.catalyzex.com", "papers.lunadong.com", "preview.aclanthology.org",
 ]
-sandbox_env = {HF_HOME = "/opt/hf", HF_HUB_OFFLINE = "1"}
+sandbox_env = {HF_HOME = "/opt/hf", HF_HUB_OFFLINE = "1", TRANSFORMERS_OFFLINE = "1"}
 continue_rounds = 0
 task_vocabulary = []
 
@@ -85,9 +91,10 @@ simulator = {domain = "circuit_steering", steering_target = "steer_to_symbol"}
 [metadata.judge]
 evaluation = "host"
 required = ""
-list_all_criteria = true
+list_all_criteria = false
+code_in_insights = true
 judge_kit = false
-gpu_phases = ["insights_strict"]
+gpu_phases = ["si"]
 timeout_sec = 7200
 
 [[metadata.source_literature]]
@@ -114,5 +121,5 @@ timeout_sec = 172800
 environment_mode = "separate"
 
 [environment]
-docker_image = "computer-science.sif"
+docker_image = "circuit-discovery.sif"
 workdir = "/workspace"

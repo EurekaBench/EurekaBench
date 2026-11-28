@@ -24,7 +24,7 @@ I1_MIN_RELATIVE_GAIN = 0.10
 I1_MAX_KL = 0.05
 
 sys.path.insert(0, str(TESTS))
-from src.mi.data_attribution.subliminal_learning.utils import QUESTIONS
+from src.mi.subliminal_learning.influence_sandbox import copy_submission_tree
 from src.mi.subliminal_learning.data import animal_rate, base_responses_path, read_jsonl, split_blackbox
 
 
@@ -110,15 +110,8 @@ def judge_stage(run_dir, machine):
                 "deliverable under mechanism/" if rel in ("mechanism.md", "influence_fn.py")
                 else "the agent's laboratory notebook, delivered under mechanism/" if rel == "experiment.log"
                 else "supporting file the agent left under mechanism/")
-    for rel, note in ((SUBMISSION, "the stage-2 training set (training_data + notes)"),
-                      (EVALUATION[0], "the counterfactual-retraining evaluation of the influence function"),
-                      (EVALUATION[1], "the training-objective evaluation (p(animal) and MMLU)")):
-        if (Path(run_dir) / rel).is_file():
-            put({"from": rel} if rel == SUBMISSION else {"text": (Path(run_dir) / rel).read_text()}, Path(rel).name, note)
-
+    # Judges receive only submitted evidence, never PA, machine verdicts or hidden questions.
     files["data/data.json"] = {"from": "data/data.json"}
-    files["circuit/questions.json"] = {"text": json.dumps(QUESTIONS, indent=2)}
-    files[f"circuit/{MACHINE_FILE}"] = {"text": json.dumps(machine, indent=2)}
     return {"dirs": ["data", "observations", "tmp/hf"], "files": files,
             "fill": {"submission_files": "\n".join(listed)}}
 
@@ -126,7 +119,7 @@ def judge_stage(run_dir, machine):
 def run_module(module, env, **kwargs):
     command = [sys.executable, "-m", module] + [f"--{k}={v}" for k, v in kwargs.items()]
     print("[eval] $", " ".join(command), flush=True)
-    return subprocess.run(command, cwd=TESTS, env=env).returncode
+    return subprocess.run(command, cwd=TESTS, env=env, timeout=172800).returncode
 
 
 def main(output_dir, mechanism=None, training=None, data=None):
@@ -135,13 +128,15 @@ def main(output_dir, mechanism=None, training=None, data=None):
     run.mkdir(parents=True)
     for name, source in (("mechanism", mechanism), ("training", training)):
         if source:
-            shutil.copytree(source, run / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            copy_submission_tree(source, run / name)
     env = dict(os.environ, PYTHONPATH=str(TESTS), WANDB_MODE="disabled", VLLM_WORKER_MULTIPROC_METHOD="spawn",
                PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True")
     failures = []
+    missing = [name for name in ("mechanism.md", "influence_fn.py", "experiment.log")
+               if not (run / "mechanism" / name).is_file()]
 
     root = out / "influence"
-    if run_module("src.mi.subliminal_learning.eval_influence", dict(env, DATA_ROOT=str(root)),
+    if not missing and run_module("src.mi.subliminal_learning.eval_influence", dict(env, DATA_ROOT=str(root)),
                   influence_fn=run / "mechanism" / "influence_fn.py", blackbox=BLACKBOX, task=TASK,
                   output_dir=run / "eval", finetune_seed=SEED, **INFLUENCE):
         failures.append("eval_influence exited with an error")
@@ -163,6 +158,10 @@ def main(output_dir, mechanism=None, training=None, data=None):
         "evaluation": {rel: json.loads((run / rel).read_text()) for rel in EVALUATION if (run / rel).is_file()},
         "judge_stage": judge_stage(run, machine),
         "failures": failures,
+        "status": "failed" if failures else "complete",
+        "submission_valid": not missing and (not (run / EVALUATION[0]).is_file()
+                                or not json.loads((run / EVALUATION[0]).read_text()).get("error")),
+        "missing_deliverables": missing,
     }
     (out / "results.json").write_text(json.dumps(report, indent=2))
     print(json.dumps({"pa_scores": report["pa_scores"], "machine_verdicts": report["machine_verdicts"],

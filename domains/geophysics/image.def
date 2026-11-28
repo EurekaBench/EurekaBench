@@ -1,0 +1,104 @@
+Bootstrap: docker
+From: python:3.12-slim
+Stage: hydrology
+
+%post
+    set -eu
+    export HOME=/tmp/build-home
+    mkdir -p "$HOME"
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates curl git jq xz-utils libgomp1 libstdc++6
+    rm -rf /var/lib/apt/lists/*
+    curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+    npm install -g --no-fund --no-audit @openai/codex @anthropic-ai/claude-code@2.1.330
+    pip install --no-cache-dir "torch==2.13.0+cu126" --index-url https://download.pytorch.org/whl/cu126
+    pip install --no-cache-dir "numpy==2.5.2" "scipy==1.17.1" "fire==0.7.1" "PyYAML==6.0.3" "pydantic==2.12.5" "matplotlib==3.10.8"
+    ln -sf /usr/local/bin/python3 /usr/bin/python3
+    python3 -m venv /opt/harbor-server
+    /opt/harbor-server/bin/pip install --no-cache-dir uvicorn fastapi asciinema
+    ln -sf /opt/harbor-server/bin/asciinema /usr/local/bin/asciinema
+    if [ -e /usr/bin/su ]; then mv /usr/bin/su /usr/bin/su.real; fi
+    printf '%s\n' '#!/bin/sh' \
+        'if [ "$(id -u)" = 0 ] && [ "$1" = root ] && [ "$2" = -s ] && [ "$4" = -c ]; then exec "$3" -c "$5"; fi' \
+        'exec /usr/bin/su.real "$@"' > /usr/bin/su
+    chmod 755 /usr/bin/su
+    mkdir -p /workspace /tests /opt/eurekabench /etc/claude-code
+    echo '{}' > /etc/claude-code/managed-settings.json
+    pip list --format=json > /opt/eurekabench/image-packages.json
+    codex --version > /opt/eurekabench/codex-version.txt
+    claude --version > /opt/eurekabench/claude-version.txt
+    rm -rf /tmp/build-home
+
+%environment
+    export MPLBACKEND=Agg
+    export LANG=C.UTF-8
+    export LC_ALL=C.UTF-8
+
+%test
+    python3 -c "import torch,numpy,scipy,fire,yaml; assert torch.__version__=='2.13.0+cu126' and torch.version.cuda=='12.6'"
+    test -x /usr/local/bin/codex
+    test -x /usr/local/bin/claude
+
+%labels
+    Task hydrology
+    Domain geophysics
+
+Bootstrap: docker
+From: ghcr.io/fenics/dolfinx/dolfinx:v0.9.0
+Stage: ice-shelf-flow-laws
+
+%environment
+    export MPLBACKEND=Agg
+    export PATH=/dolfinx-env/bin:$PATH
+    export XLA_PYTHON_CLIENT_PREALLOCATE=false
+
+%post
+    set -eu
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y --no-install-recommends ca-certificates curl git tmux xz-utils python3-venv
+    rm -rf /var/lib/apt/lists/*
+    curl -fsSL https://nodejs.org/dist/v22.14.0/node-v22.14.0-linux-x64.tar.xz | tar -xJ -C /usr/local --strip-components=1
+    npm install -g @anthropic-ai/claude-code @openai/codex
+    PY=/dolfinx-env/bin/python
+    test -x "${PY}"
+    NUMPY_VER=$("${PY}" -c "import numpy; print(numpy.__version__)")
+    "${PY}" -m pip install --no-cache-dir "numpy==${NUMPY_VER}" "fire==0.7.1" "scipy>=1.14" "sympy>=1.12" \
+        "pydantic==2.12.5" "PyYAML==6.0.3" "rich==14.2.0" pandas "matplotlib>=3.8.0" "scikit-learn>=1.4" \
+        "tensorflow-probability>=0.23.0" "optax>=0.1.7" "jax[cuda12]"
+    mkdir -p /opt/fenicsx/envs/dolfinx/bin
+    printf '#!/bin/sh\nexec %s "$@"\n' "${PY}" > /opt/fenicsx/envs/dolfinx/bin/python
+    chmod +x /opt/fenicsx/envs/dolfinx/bin/python
+    test -x /usr/bin/python3
+    /usr/bin/python3 -m venv /opt/harbor-server
+    /opt/harbor-server/bin/pip install --no-cache-dir uvicorn fastapi asciinema
+    ln -sf /opt/harbor-server/bin/asciinema /usr/local/bin/asciinema
+    if [ -e /usr/bin/su ]; then mv /usr/bin/su /usr/bin/su.real; fi
+    printf '%s\n' '#!/bin/sh' \
+        'if [ "$(id -u)" = 0 ] && [ "$1" = root ] && [ "$2" = -s ] && [ "$4" = -c ]; then exec "$3" -c "$5"; fi' \
+        'exec /usr/bin/su.real "$@"' > /usr/bin/su
+    chmod 755 /usr/bin/su
+    mkdir -p /workspace /tests /opt/eurekabench /etc/claude-code
+    echo '{}' > /etc/claude-code/managed-settings.json
+    /opt/fenicsx/envs/dolfinx/bin/python -c "import numpy, ufl, dolfinx, mpi4py, petsc4py; from dolfinx.fem.petsc import LinearProblem; print('dolfinx', dolfinx.__version__)"
+    "${PY}" -c "import scipy, sympy, jax, optax, fire; print('agent packages ok')"
+    "${PY}" -c "import importlib.util; assert importlib.util.find_spec('diffice_jax') is None, 'diffice_jax leaked into the image'"
+
+Bootstrap: localimage
+From: {{ BASE }}
+Stage: ice-shelf-flow-laws-verifier
+
+%arguments
+    BASE=ice-shelf-flow-laws.sif
+
+%post
+    set -eu
+    export PIP_CACHE_DIR=/var/tmp
+    apt-get update
+    apt-get install -y --no-install-recommends python3-venv
+    rm -rf /var/lib/apt/lists/*
+    /usr/bin/python3 -m venv /opt/ssa_eval
+    /opt/ssa_eval/bin/pip install "jax[cuda12]==0.4.26" "jaxlib==0.4.26" "tensorflow-probability==0.23.0" \
+        "optax==0.2.2" "numpy==1.26.4" "scipy==1.11.4" "matplotlib>=3.8" "fire==0.7.1" \
+        "DIFFICE_jax @ git+https://github.com/YaoGroup/DIFFICE_jax.git@0af8ea5"
+    /opt/ssa_eval/bin/python -c "import jax, diffice_jax, optax, tensorflow_probability, scipy.io; print('ssa eval environment ok')"

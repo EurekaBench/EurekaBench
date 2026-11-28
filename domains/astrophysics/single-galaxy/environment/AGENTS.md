@@ -44,3 +44,4 @@ Every command takes `--suite IllustrisTNG` and `--set_type LH`. Files are downlo
 - **Snapshot numbering**: snapshots are numbered 000–090 from early times to today; `90` is z=0. Not every number is stored for every simulation; z=0 always is.
 
 These six commands are the only provided interface. No analysis, statistics, or comparison helpers are provided.
+Archive downloads are cached privately per trial and published into this workspace. Simulation names are LH_0 through LH_999; arbitrary paths and unconfigured suites/sets are rejected.

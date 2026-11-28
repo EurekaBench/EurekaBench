@@ -1,4 +1,8 @@
 import json
+import importlib.util
+import secrets
+import shutil
+import tempfile
 import os
 import re
 import threading
@@ -122,6 +126,8 @@ class DreamsSimulator:
                 for e in self.tc.operation_ls(COLLECTION, path=path)]
 
     def fetch(self, relpath):
+        parts=relpath.strip('/').split('/') if isinstance(relpath,str) else []
+        if not parts or any(part in ('','.','..') for part in parts):raise ValueError('invalid archive path')
         dest = os.path.join(self.data_dir, relpath.lstrip("/"))
         if os.path.exists(dest) and os.path.getsize(dest) > 0:
             return dest
@@ -289,8 +295,7 @@ from urllib.parse import urlparse
 
 MOUNT = "dreams_data"
 COMMANDS = ('list_simulations', 'get_params', 'get_group_catalog', 'get_merger_tree')
-EVAL_METHODS = ('list_simulations', 'get_params', 'params_file', 'catalog_paths', 'sim_names', 'suite_path', 'fetch', 'ls', 'tree_path', 'get_group_catalog', 'get_merger_tree')
-VERIFIER_COMMANDS = COMMANDS + ("call", "container_data_dir")
+VERIFIER_COMMANDS = COMMANDS + ("evaluate",)
 
 
 def map_paths(value, src, dst):
@@ -303,43 +308,95 @@ def map_paths(value, src, dst):
     return value
 
 
+def validate_simulation(name):
+    if not isinstance(name, str) or not re.fullmatch(r"box_[0-9]{1,4}", name):
+        raise ValueError("sim_name must name a DREAMS box")
+    return name
+
+def publish_file(source, root, relative):
+    """Publish from private cache through nofollow directory fds and atomic replace."""
+    if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+        raise ValueError("invalid archive destination")
+    root.mkdir(exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in relative.parts[:-1]:
+            try: os.mkdir(part, dir_fd=fd)
+            except FileExistsError: pass
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd); fd = child
+        temporary = ".publish-" + uuid.uuid4().hex
+        out = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as dst, open(source, "rb") as src:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            os.replace(temporary, relative.name, src_dir_fd=fd, dst_dir_fd=fd)
+        finally:
+            try: os.unlink(temporary, dir_fd=fd)
+            except FileNotFoundError: pass
+    finally: os.close(fd)
+
+
 class Simulator:
     def __init__(self, export_dir, export_prefix, work_dir, record_path="", bridge_key=""):
-        workspace = Path(export_dir).resolve().parent
-        self.sim = DreamsSimulator(data_dir=str(workspace / MOUNT))
+        self.workspace = Path(export_dir).resolve().parent
+        self.work_dir = Path(work_dir).resolve()
+        self.work_dir.mkdir(parents=True,exist_ok=True)
+        self.sim = DreamsSimulator(data_dir=str(self.work_dir / 'private-archive'))
         self.prefix = export_prefix.rsplit("/", 1)[0] + "/" + MOUNT
         self.record_path = record_path
         self.bridge_key = bridge_key
         self.accessed = set()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.record(None)
 
     def report(self, value):
-        return map_paths(value, self.sim.data_dir, self.prefix)
+            if isinstance(value, str) and value.startswith(str(self.sim.data_dir) + "/"):
+                source = Path(value).resolve(strict=True)
+                base = Path(self.sim.data_dir).resolve()
+                if not source.is_relative_to(base) or not source.is_file():
+                    raise ValueError("archive output escaped its private cache")
+                rel = source.relative_to(base)
+                publish_file(source, self.workspace / MOUNT, rel)
+                return str(Path(self.prefix) / rel)
+            if isinstance(value, dict):
+                return {name: self.report(item) for name, item in value.items()}
+            if isinstance(value, (tuple, list)):
+                return [self.report(item) for item in value]
+            return value
 
     def served(self, function, params, logged=False):
-        try:
-            result = function(**params)
-        except Exception as exc:
-            message = str(exc).replace(self.sim.data_dir, self.prefix).replace(os.path.expanduser("~"), "~")
-            raise RuntimeError(f"{type(exc).__name__}: {message}") from None
-        self.record(params.get("sim_name") if logged else None)
-        return self.report(result)
+            if logged:
+                validate_simulation(params.get("sim_name"))
+                if "snapshot" in params and (type(params["snapshot"]) is not int or not 0 <= params["snapshot"] <= 999):
+                    raise ValueError("snapshot must be an integer output number")
+                if "extended" in params and type(params["extended"]) is not bool:
+                    raise ValueError("extended must be a boolean")
+            with self.lock:
+                self.record(params.get("sim_name") if logged else None)
+                try:
+                    return self.report(function(**params))
+                except Exception as exc:
+                    message = str(exc).replace(self.sim.data_dir, self.prefix).replace(os.path.expanduser("~"), "~")
+                    raise RuntimeError(f"{type(exc).__name__}: {message}") from None
 
     def record(self, sim_name):
-        with self.lock:
-            if sim_name:
-                self.accessed.add(str(sim_name))
-            if not self.record_path:
-                return
-            boxes = set(self.accessed)
-            root = Path(self.sim.data_dir)
-            if root.is_dir():
-                for p in root.rglob("box_*"):
-                    if p.is_dir() and any(f.is_file() for f in p.rglob("*")):
-                        boxes.add(p.name)
-            with open(self.record_path, "w") as f:
-                json.dump({"n_accessed": len(boxes),
-                           "boxes": sorted(boxes, key=lambda n: trailing_int(n) or 0)}, f, indent=2)
+            with self.lock:
+                if sim_name:
+                    self.accessed.add(str(sim_name))
+                if not self.record_path:
+                    return
+                boxes = set(self.accessed)
+                root = Path(self.sim.data_dir)
+                if root.is_dir():
+                    for p in root.rglob("box_*"):
+                        if p.is_dir() and any(f.is_file() for f in p.rglob("*")):
+                            boxes.add(p.name)
+                path = Path(self.record_path)
+                temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+                temporary.write_text(json.dumps({"n_accessed": len(boxes),
+                    "boxes": sorted(boxes, key=lambda n: trailing_int(n) or 0)}, indent=2))
+                os.replace(temporary, path)
 
     def list_simulations(self):
         return self.served(self.sim.list_simulations, {})
@@ -353,29 +410,32 @@ class Simulator:
     def get_merger_tree(self, sim_name, extended=True):
         return self.served(self.sim.get_merger_tree, {"sim_name": sim_name, "extended": extended}, logged=True)
 
-    def container_data_dir(self):
-        return self.prefix
-
-    def call(self, key, name, args=(), kwargs=None):
-        if key != self.bridge_key or name not in EVAL_METHODS:
-            raise ValueError("request rejected")
-        return self.report(getattr(self.sim, name)(*args, **(kwargs or {})))
+    def evaluate(self, key, inputs):
+            if not isinstance(key, str) or not self.bridge_key or not secrets.compare_digest(key, self.bridge_key):
+                raise ValueError("request rejected")
+            if inputs != {"mechanisms": "/workspace/mechanisms"}:
+                raise ValueError("expected only /workspace/mechanisms")
+            missing = [name for name in ('mechanism.md', 'mechanism.py', 'experiment.log')
+                       if not (self.workspace / 'mechanisms' / name).is_file()]
+            if missing:
+                return {'submission_valid': False, 'evaluation_complete': True,
+                        'pa_scores': {'PA1': 0.0, 'PA2': 0.0, 'PA3': 0.0, 'PA4': 0.0},
+                        'missing_deliverables': missing,
+                        'failures': ['required deliverables were not handed in']}
+            tests = Path(os.environ["EUREKA_SESSION"]) / "tests"
+            import sys
+            sys.path.insert(0, str(tests))
+            spec = importlib.util.spec_from_file_location("trusted_wdm_tree_evaluator", tests / "evaluate.py")
+            evaluator = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(evaluator)
+            with self.lock, tempfile.TemporaryDirectory(prefix="evaluation_", dir=self.work_dir) as folder:
+                output = Path(folder) / "results.json"
+                evaluator.main(str(self.workspace / "mechanisms/mechanism.py"), str(output),
+                    data_dir=str(Path(folder) / "raw"), n_sims=0,
+                    image=os.environ["EUREKA_AGENT_IMAGE"], archive_factory=DreamsSimulator)
+                return json.loads(output.read_text())
 
     def extra_hosts(self):
         self.sim.connect()
         host = urlparse(self.sim.https_server).hostname
         return [host] if host else []
-
-    def passthrough(self, verb, relpath, headers):
-        headers = {k.lower(): v for k, v in headers.items()}
-        if not self.bridge_key or headers.get("authorization") != f"Bearer {self.bridge_key}":
-            return 403, {"Content-Type": "text/plain"}, b"request rejected"
-        self.sim.connect()
-        forward = {"Authorization": self.sim.https_auth.get_authorization_header()}
-        if "range" in headers:
-            forward["Range"] = headers["range"]
-        r = requests.request(verb, self.sim.https_server + requests.utils.quote(relpath), headers=forward,
-                             timeout=600)
-        kept = {k: r.headers[k] for k in ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
-                if k in r.headers}
-        return r.status_code, kept, (b"" if verb == "HEAD" else r.content)

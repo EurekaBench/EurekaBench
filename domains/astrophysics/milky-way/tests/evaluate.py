@@ -1,6 +1,4 @@
-import ast
 import importlib.util
-import inspect
 import json
 import os
 import sys
@@ -11,6 +9,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import fire
+from mechanism_contract import ContractFailure
+from mechanism_sandbox import IsolatedMechanism, SandboxInfrastructureError
+from archive_boundary import safe_hdf5
 import h5py
 import numpy as np
 import requests
@@ -182,6 +183,10 @@ HEARTBEAT = 15.0
 MIN_EVAL_SIMS = 20
 MAX_HOST_MATCH_DEX = 0.15
 
+
+class IneligibleHost(ValueError):
+    """A simulation fails the original physical cohort-selection requirements."""
+
 EDGES = np.geomspace(*R_OVER_R200_LIMITS, N_PROFILE_BINS + 1)
 CENTERS = np.sqrt(EDGES[:-1] * EDGES[1:])
 INNER_R_OVER_R200 = 0.1
@@ -190,10 +195,10 @@ PA_IDS = ["PA1", "PA2"]
 
 INTERFACE = ("COEFFS", "predict_profile", "fit_coeffs")
 
-DM_TYPES = [1, 2]
+DM_TYPES = [1, 2, 3]
 DM_PARTICLE_GROUPS = ("PartType1", "PartType2", "PartType3")
 BARYON_PARTICLE_GROUPS = ("PartType0", "PartType4", "PartType5")
-WITHHELD_PARTICLE_FIELDS = ("Potential",)
+WITHHELD_PARTICLE_FIELDS = ("Potential", "SubfindDMDensity", "SubfindDensity", "SubfindHsml", "SubfindVelDisp")
 HYDRO_BARYON_WORDS = ("Gas", "Star", "Stellar", "BH", "SFR", "Wind", "Bfld", "Metal")
 HYDRO_LOCATOR_FIELDS = ("GroupPos", "GroupVel", "GroupFirstSub", "GroupNsubs",
                         "SubhaloPos", "SubhaloVel", "SubhaloGrNr", "SubhaloParent",
@@ -213,55 +218,13 @@ def progress(label, done, total, t0, note=""):
 
 
 def call_with_timeout(fn, timeout, *args):
-    out, error = [], []
-
-    def run():
-        try:
-            out.append(fn(*args))
-        except BaseException as exc:
-            error.append(exc)
-
-    worker = threading.Thread(target=run, daemon=True)
-    t0 = time.time()
-    worker.start()
-    name = getattr(fn, "__name__", str(fn))
-    while worker.is_alive():
-        elapsed = time.time() - t0
-        if elapsed >= timeout:
-            break
-        worker.join(min(HEARTBEAT, timeout - elapsed))
-        if worker.is_alive():
-            print(f"[eval]   ... {name} still running, {time.time() - t0:.0f}s of "
-                  f"{timeout:.0f}s", flush=True)
-    if worker.is_alive():
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
-    if error:
-        raise error[0]
-    return out[0], time.time() - t0
+    # Each method enforces its own OS-process deadline and kills its private PID namespace.
+    start = time.time()
+    return fn(*args), time.time() - start
 
 
-def is_main_guard(node):
-    test = node.test
-    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-            and test.left.id == "__name__"
-            and any(isinstance(c, ast.Constant) and c.value == "__main__"
-                    for c in test.comparators))
 
 
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        if not is_main_guard(node):
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
 
 
 def entry_kept(name):
@@ -313,6 +276,7 @@ def write_served_copy(src_path, dst_path):
     os.makedirs(os.path.dirname(dst_path), exist_ok=True)
     tmp = f"{dst_path}.part.{os.getpid()}.{threading.get_ident()}"
     try:
+        safe_hdf5(src_path)
         with h5py.File(src_path, "r") as src, h5py.File(tmp, "w") as dst:
             copy_without_dark_matter(src, dst)
         os.replace(tmp, dst_path)
@@ -334,7 +298,7 @@ def read_host_particles(bb, relpath, host, ptypes):
                 continue
             served[ptype] = {}
             for name, ds in group.items():
-                if name in WITHHELD_PARTICLE_FIELDS:
+                if name == "Potential" or (ptype in (0, 4, 5) and name in WITHHELD_PARTICLE_FIELDS):
                     continue
                 offset = ds.id.get_offset()
                 if ds.chunks is None and ds.compression is None and offset is not None:
@@ -468,30 +432,12 @@ class EvalArchive:
                          sim_name=sim_name, extended=extended)
 
 
-def takes_archive(module):
-    return len(inspect.signature(module.predict_profile).parameters) >= 3
 
 
-def load_mechanism(mechanism_path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", mechanism_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in INTERFACE:
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "COEFFS") and len(list(module.COEFFS)) > MAX_COEFFS:
-        problems.append(f"COEFFS has {len(list(module.COEFFS))} entries, "
-                        f"limit {MAX_COEFFS}")
-    with open(mechanism_path) as f:
-        scan = ImportScan()
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS) - set(sys.stdlib_module_names))
-    if bad:
-        problems.append(f"imports outside numpy, scipy, h5py and the standard library "
-                        f"that the model can reach: {bad}")
-    return module, blocking, problems
+def load_mechanism(mechanism_path, image=None):
+    module = IsolatedMechanism(mechanism_path, image or os.environ.get("EUREKA_AGENT_IMAGE"),
+                               PREDICT_TIMEOUT, FIT_TIMEOUT)
+    return module, [], []
 
 
 def suite_relpaths(bb, sim_name, kind):
@@ -541,7 +487,7 @@ def host_dm(bb, sim_name, kind):
         cat_paths = [bb.fetch(cat_rel)]
     host = find_host(cat_paths)
     if host is None:
-        raise RuntimeError(f"no clean Milky-Way-mass host in the {kind} catalog")
+        raise IneligibleHost(f"no clean Milky-Way-mass host in the {kind} catalog")
     pos, mass = read_dm(bb, snap_rel, host["type_start"][1], host["type_count"][1])
     dist = host_distances(pos, host)
     return host, dist, mass
@@ -551,7 +497,7 @@ def measure_box(bb, sim_name):
     hydro, dist_h, mass_h = host_dm(bb, sim_name, "hydro")
     twin, dist_n, mass_n = host_dm(bb, sim_name, "nbody")
     if abs(np.log10(hydro["m200_msun"] / twin["m200_msun"])) > MAX_HOST_MATCH_DEX:
-        raise RuntimeError(
+        raise IneligibleHost(
             f"hydro and twin hosts do not match: M200c {hydro['m200_msun']:.3e} "
             f"vs {twin['m200_msun']:.3e} Msun")
     dm_share = (twin["omega_m"] - OMEGA_B) / twin["omega_m"]
@@ -560,7 +506,7 @@ def measure_box(bb, sim_name):
     rho_hydro = profile_on_grid(dist_h, mass_h, hydro["hubble"],
                                 twin["r200_ckpc_h"])
     if not (np.isfinite(rho_nbody).all() and np.isfinite(rho_hydro).all()):
-        raise RuntimeError("empty shells in the measured profiles")
+        raise IneligibleHost("empty shells in the measured profiles")
     return {"rho_nbody": rho_nbody,
             "log_rho": np.log10(rho_hydro),
             "r200_kpc": twin["r200_kpc"],
@@ -573,6 +519,8 @@ def measure_box(bb, sim_name):
 def measure_box_with_retry(bb, sim_name):
     try:
         return measure_box(bb, sim_name)
+    except IneligibleHost:
+        raise
     except Exception:
         time.sleep(2.0)
         return measure_box(bb, sim_name)
@@ -627,7 +575,10 @@ def per_host_check(mech, props, coeffs, pred, extra, n_probe=32, seed=0, toleran
     rng = np.random.default_rng(seed)
     n = pred.shape[0]
     probe = rng.choice(n, size=min(n_probe, n), replace=False)
-    worst = 0.0
+    fresh = np.asarray(mech.predict_profile(props, coeffs, *extra), dtype=float)
+    order = np.arange(n)[::-1]
+    reversed_prediction = np.asarray(mech.predict_profile(subset_props(props, order), coeffs, *extra), dtype=float)[order]
+    worst = max(float(np.max(np.abs(fresh - pred))), float(np.max(np.abs(reversed_prediction - pred))))
     for i in probe:
         alone = np.asarray(mech.predict_profile(subset_props(props, slice(i, i + 1)),
                                                 coeffs, *extra), dtype=np.float64)
@@ -644,25 +595,20 @@ def rmse_score(metrics, baseline):
 
 
 def held_out_file(output):
-    tests = Path(__file__).resolve().parent
-    boxes = set()
-    for name in ("holdout_union.json", "accessed_sims.json"):
-        if (tests / name).is_file():
-            with open(tests / name) as f:
-                boxes.update(json.load(f).get("boxes", []))
-    path = Path(output).with_name("held_out_accessed.json")
-    with open(path, "w") as f:
-        json.dump({"n_accessed": len(boxes), "boxes": sorted(boxes, key=lambda n: trailing_int(n) or 0)}, f, indent=2)
+    # Only this independent trial's immutable host record defines its exclusions.
+    path = Path(__file__).resolve().parent / "accessed_sims.json"
+    if not path.is_file():
+        raise SandboxInfrastructureError("this trial's accessed_sims.json was not transferred to the verifier")
     return str(path)
 
 
-def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, accessed_file=None,
-         predict_timeout=None, fit_timeout=None):
+def main(mechanism, output, data_dir=None, n_sims=0, seed=0, workers=6, accessed_file=None,
+         predict_timeout=None, fit_timeout=None, image=None, archive_factory=None):
     global PREDICT_TIMEOUT, FIT_TIMEOUT
     if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
+        PREDICT_TIMEOUT = max(7200.0, float(predict_timeout))
     if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
+        FIT_TIMEOUT = max(7200.0, float(fit_timeout))
     print(f"[eval] budgets: predict {PREDICT_TIMEOUT:.0f}s, fit {FIT_TIMEOUT:.0f}s", flush=True)
     mechanism_path = str(mechanism)
     if accessed_file is None:
@@ -721,7 +667,9 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
         report["error"] = "mechanism.py not found"
     else:
         try:
-            mech, blocking, problems = load_mechanism(mechanism_path)
+            mech, blocking, problems = load_mechanism(mechanism_path, image)
+        except SandboxInfrastructureError:
+            raise
         except Exception:
             mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
         report["interface_problems"] = problems
@@ -735,7 +683,7 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
     if report.get("error"):
         print(f"[eval] ERROR: {report['error']}", flush=True)
 
-    with_archive = mech is not None and takes_archive(mech)
+    with_archive = mech is not None
     if mech is not None:
         report["interface"] = "archive" if with_archive else "earlier"
         if not with_archive:
@@ -745,27 +693,14 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
 
     if mech is not None:
         if str(accessed_file).strip().lower() in ("none", "ignore"):
-            accessed = set()
-            report["exclusion_waived"] = True
-            report["protocol"]["exclusion_note"] = (
-                "access-based exclusion waived by the operator: the run accessed "
-                "the whole suite, so the metrics are computed over simulations the "
-                "agent saw during its investigation and the in-suite pass is not "
-                "blind; the refit pass still scores on a half disjoint from the "
-                "fitting half")
-            print("[eval] WARNING: access-based exclusion waived; the metrics are "
-                  "not blind for this run")
-        else:
-            if not os.path.isfile(accessed_file):
-                raise RuntimeError(
-                    f"{accessed_file} not found; the held-out set is the complement "
-                    "of the simulations the run accessed, so the evaluation cannot "
-                    "proceed without it")
-            with open(accessed_file) as f:
-                accessed = set(json.load(f).get("boxes", []))
-            print(f"[eval] excluding {len(accessed)} simulations the run accessed")
+            raise SandboxInfrastructureError("waiving this trial's held-out exclusion is forbidden")
+        if not os.path.isfile(accessed_file):
+            raise SandboxInfrastructureError("the trial access record is missing")
+        with open(accessed_file) as file:
+            accessed = set(json.load(file)["boxes"])
+        print(f"[eval] excluding {len(accessed)} simulations this trial accessed")
 
-        bb = DreamsBlackBox(data_dir=data_dir)
+        bb = (archive_factory or DreamsBlackBox)(data_dir=data_dir)
         rng = np.random.default_rng(seed)
         info = bb.list_simulations()
         columns, rows = read_param_table(bb.params_file())
@@ -792,16 +727,20 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
                 name = futures[future]
                 try:
                     data[name] = future.result()
+                except IneligibleHost as exc:
+                    print(f"[eval] ineligible {name}: {exc}", flush=True)
+                    skipped.append({"sim_name": name, "reason": str(exc)})
                 except Exception as exc:
-                    print(f"  [skip] {name}: {exc}", flush=True)
-                    skipped.append(name)
+                    raise SandboxInfrastructureError(f"measurement failed for {name}") from exc
                 if done % 25 == 0 or done == len(futures):
                     progress("measure", done, len(futures), t0,
                              f"{len(data)} usable")
         report["n_measure_skipped"] = len(skipped)
+        report["ineligible_hosts"] = skipped
 
         if len(data) < MIN_EVAL_SIMS:
             report["error"] = f"only {len(data)} usable held-out simulations"
+            report["status"] = "failed"
             print(f"[eval] ERROR: {report['error']}", flush=True)
         else:
             boxes = sorted(data, key=trailing_int)
@@ -829,12 +768,11 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
                     in_suite["per_host"] = per_host_check(
                         mech, props, list(mech.COEFFS), pred, extra, seed=seed)
                     if not in_suite["per_host"]["passed"]:
-                        print("  [note] predict_profile does not predict one host "
-                              "at a time: a host's profile changes by up to "
-                              f"{in_suite['per_host']['max_difference']:.3g} when it "
-                              "is evaluated on its own; recorded for the judge, the "
-                              "metrics are still computed", flush=True)
+                        raise ContractFailure("predict_profile changes its prediction when a host is evaluated alone")
+            except SandboxInfrastructureError:
+                raise
             except Exception as exc:
+                report["submission_valid"] = False
                 in_suite = {"r2_full": None, "rmse_full": None,
                             "r2_inner": None, "rmse_inner": None, "error": str(exc)}
             report["in_suite"] = in_suite
@@ -843,6 +781,11 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
                   f"r2_inner={in_suite['r2_inner']} rmse_inner={in_suite['rmse_inner']}",
                   flush=True)
 
+            if report.get("submission_valid") is False:
+                report["evaluation_complete"] = True
+                report["predictive_accuracy_total"] = len(PA_IDS)
+                Path(output).write_text(json.dumps(report, indent=2))
+                return report
             fit_sel = np.zeros(len(boxes), dtype=bool)
             fit_sel[rng.permutation(len(boxes))[:half]] = True
             refit = {"n_fit": int(fit_sel.sum()), "n_test": int((~fit_sel).sum())}
@@ -855,11 +798,6 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
                     subset_props(props, fit_sel), truth[fit_sel], list(mech.COEFFS),
                     *extra)
                 coeffs2 = [float(c) for c in coeffs2]
-                if len(coeffs2) > MAX_COEFFS:
-                    refit["contract_violation"] = (f"fit_coeffs returned {len(coeffs2)} "
-                                                   f"constants, limit {MAX_COEFFS}")
-                    print(f"[eval] contract violation, recorded and scored anyway: "
-                          f"{refit['contract_violation']}", flush=True)
                 refit["fit_seconds"] = round(seconds, 3)
                 refit["coeffs"] = [round(c, 8) for c in coeffs2]
                 pred2, seconds = call_with_timeout(
@@ -868,7 +806,13 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
                 refit.update(compute_metrics(np.asarray(pred2, np.float64),
                                              truth[~fit_sel]))
                 refit["predict_seconds"] = round(seconds, 3)
+                refit["per_host"] = per_host_check(mech, subset_props(props, ~fit_sel), coeffs2, pred2, extra, seed=seed)
+                if not refit["per_host"]["passed"]:
+                    raise ContractFailure("refitted prediction depends on other hosts in its batch")
+            except SandboxInfrastructureError:
+                raise
             except Exception as exc:
+                report["submission_valid"] = False
                 refit.update({"r2_full": None, "rmse_full": None,
                               "r2_inner": None, "rmse_inner": None, "error": str(exc)})
             report["refit"] = refit
@@ -882,6 +826,11 @@ def main(mechanism, output, data_dir=None, n_sims=100, seed=0, workers=6, access
                 "PA2": round(rmse_score(refit, baseline_refit), 4),
             }
 
+    if report.get("error"):
+        report["submission_valid"] = False
+    if report.get("submission_valid") is False:
+        report["pa_scores"] = {pid: 0.0 for pid in PA_IDS}
+    report["evaluation_complete"] = report.get("status") != "failed"
     report["predictive_accuracy"] = round(
         sum(report["pa_scores"][p] for p in PA_IDS) / len(PA_IDS), 4)
     report["predictive_accuracy_total"] = len(PA_IDS)

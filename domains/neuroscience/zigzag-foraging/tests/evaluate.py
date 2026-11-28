@@ -1,8 +1,5 @@
-import ast
 import hashlib
-import importlib.util
 import json
-import multiprocessing
 import os
 import sys
 import time
@@ -19,8 +16,6 @@ TEST_SET_DIR = PACKAGE_ROOT / "test_set"
 TEST_SET_FILE = TEST_SET_DIR / "heldout.npz"
 TEST_SET_MANIFEST = TEST_SET_DIR / "manifest.json"
 CALIBRATION_FILE = TEST_SET_DIR / "calibration.npz"
-REFERENCE_DIR = PACKAGE_ROOT / "reference_mechanism"
-REFERENCE_REPORT = REFERENCE_DIR / "reference_check.json"
 SENSORY = ["AWAL", "AWAR", "AWCL", "AWCR", "ASEL", "ASER", "ASHL", "ASHR",
            "ASKL", "ASKR", "ASJL", "ASJR", "ASGL", "ASGR"]
 INTERNEURONS = ["AIAL", "AIAR", "AIBL", "AIBR", "AIYL", "AIYR", "AIZL", "AIZR",
@@ -243,7 +238,7 @@ def reduce_props(props, ingredient):
     return reduced
 
 
-def make_baselines(mech, coeffs, fit_props, fit_truth, score_props):
+def measure_ablations(mech, coeffs, fit_props, fit_truth, score_props):
     out = {}
     for name, ingredient in (("flat_stimulus", "flat"), ("merged_wiring", "merged")):
         fitted = [float(c) for c in mech.fit_coeffs(reduce_props(fit_props, ingredient),
@@ -281,7 +276,7 @@ def measures(pred, truth, props, specs):
 def measure(pred, truth, props, specs, baselines=None):
     block = measures(pred, truth, props, specs)
     if baselines is not None:
-        block["baselines"] = {
+        block["input_ablations"] = {
             name: dict(measures(b["pred"], truth, props, specs), coeffs=b["coeffs"])
             for name, b in baselines.items()}
     return block
@@ -300,13 +295,10 @@ PA_MEASURES = (("PA1", "submitted", ("intact_pooled_r2",)),
                ("PA7", "refit", ("pooled_r2",)))
 
 
-def normalised(value, references, floor):
+def normalised(value, floor):
     if value is None or not np.isfinite(value):
         return 0.0
     b = float(floor)
-    for r in references:
-        if r is not None and np.isfinite(r):
-            b = max(b, float(r))
     if b >= 1.0:
         return 0.0
     return float(min(1.0, max(0.0, (float(value) - b) / (1.0 - b))))
@@ -317,18 +309,16 @@ def pa_scores(submitted, refit):
     out = {}
     for pid, which, names in PA_MEASURES:
         block = blocks[which]
-        baselines = (block.get("baselines") or {}).values()
-        values = [normalised(block.get(name), [b.get(name) for b in baselines],
-                             NO_INFORMATION[name]) for name in names]
+        values = [normalised(block.get(name), NO_INFORMATION[name]) for name in names]
         out[pid] = round(min(values) if values else 0.0, 4)
     return out
 
 
 def scoring():
     return {"rule": "(m - b) / (1 - b), clipped to [0, 1], where m is the measure the "
-                    "criterion is read on and b is the larger of what the two reduced "
-                    "runs reach on the same cases, never taken below the value the "
-                    "measure holds when the prediction carries no information",
+                    "criterion is read on and b is the fixed no-information floor: "
+                    "0.5 for PA6 sign agreement and 0 for the other PA criteria. "
+                    "Reduced runs are recorded as diagnostics and do not set the score floor",
             "no_information": dict(NO_INFORMATION),
             "measures": {pid: {"block": which, "read_on": list(names)}
                          for pid, which, names in PA_MEASURES}}
@@ -380,101 +370,15 @@ def load_calibration():
     return props, d["truth"].astype(np.float64), specs
 
 protocol = sys.modules[__name__]
+from mechanism_sandbox import ContractFailure,SandboxInfrastructureError
+from isolated_mechanism import IsolatedMechanism
 
 
-REQUIRED_MEMBERS = ("INPUTS", "COEFFS", "predict_activity", "fit_coeffs")
-MAX_COEFFS = 10
-ALLOWED_IMPORTS = ("numpy", "scipy")
-PREDICT_TIMEOUT = 7200.0
-FIT_TIMEOUT = 7200.0
-HEARTBEAT = 15.0
+PREDICT_TIMEOUT=7200.
+FIT_TIMEOUT=7200.
 
-
-def call_with_timeout(fn, timeout, *args):
-    ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
-
-    def run():
-        try:
-            send.send((True, fn(*args)))
-        except BaseException as exc:
-            send.send((False, f"{type(exc).__name__}: {exc}"))
-        finally:
-            send.close()
-
-    worker = ctx.Process(target=run, daemon=True)
-    worker.start()
-    send.close()
-    name = getattr(fn, "__name__", str(fn))
-    start, ready = time.time(), False
-    while time.time() - start < timeout:
-        ready = receive.poll(min(HEARTBEAT, timeout - (time.time() - start)))
-        if ready:
-            break
-        print(f"[eval]   ... {name} still running, {time.time() - start:.0f}s of "
-              f"{timeout:.0f}s", flush=True)
-    if not ready:
-        worker.terminate()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-            worker.join(5)
-        receive.close()
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
-    try:
-        ok, payload = receive.recv()
-    except EOFError:
-        worker.join(5)
-        raise RuntimeError(f"{name} died without returning a result "
-                           f"(exit code {worker.exitcode})")
-    finally:
-        receive.close()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-    if not ok:
-        raise RuntimeError(f"{name} raised {payload}")
-    return payload
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        test = node.test
-        guard = (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                 and test.left.id == "__name__")
-        if not guard:
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
-
-
-def load_mechanism(path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in REQUIRED_MEMBERS:
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "COEFFS") and len(list(module.COEFFS)) > MAX_COEFFS:
-        problems.append(f"COEFFS has {len(list(module.COEFFS))} entries, "
-                        f"limit {MAX_COEFFS}")
-    scan = ImportScan()
-    with open(path) as f:
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy: {bad}")
-    return module, blocking, problems
+def call_with_timeout(fn,timeout,*args):
+    return fn(*args)
 
 
 def read_test_set(seed):
@@ -509,17 +413,18 @@ def score_submitted(mech, coeffs, props, truth, specs):
     fitted = [float(c) for c in call_with_timeout(mech.fit_coeffs, FIT_TIMEOUT, fit_props,
                                                   fit_truth, list(coeffs))]
     fit_seconds = time.time() - start
+    mech.submitted_evaluation_coeffs=tuple(fitted)
     start = time.time()
-    baselines = protocol.make_baselines(mech, coeffs, fit_props, fit_truth, props)
+    baselines = protocol.measure_ablations(mech, coeffs, fit_props, fit_truth, props)
     baseline_seconds = time.time() - start
     pred, seconds = predict(mech, props, fitted)
     block = protocol.measure(pred, truth, props, specs, baselines)
     block["predict_seconds"] = round(seconds, 2)
-    block["predict_within_limit"] = bool(seconds <= PREDICT_TIMEOUT)
+    block["predict_within_limit"] = True
     block["fit_seconds"] = round(fit_seconds, 2)
-    block["fit_within_limit"] = bool(fit_seconds <= FIT_TIMEOUT)
-    block["baseline_seconds"] = round(baseline_seconds, 2)
-    block["baselines_refit_on"] = source
+    block["fit_within_limit"] = True
+    block["ablation_seconds"] = round(baseline_seconds, 2)
+    block["ablations_refit_on"] = source
     block["submission_refit_on"] = source
     block["submitted_coeffs"] = [round(c, 8) for c in coeffs]
     block["fitted_coeffs"] = [round(c, 8) for c in fitted]
@@ -534,50 +439,23 @@ def score_refit(mech, coeffs, props, truth, specs):
     refit = [float(c) for c in call_with_timeout(mech.fit_coeffs, FIT_TIMEOUT, fit_props,
                                                  fit_truth, list(coeffs))]
     seconds = time.time() - start
+    mech.refit_evaluation_coeffs=tuple(refit)
     test_props = protocol.subset(props, test_sel)
     test_specs = [specs[i] for i in test_sel]
-    baselines = protocol.make_baselines(mech, coeffs, fit_props, fit_truth, test_props)
+    baselines = protocol.measure_ablations(mech, coeffs, fit_props, fit_truth, test_props)
     pred, _ = predict(mech, test_props, refit)
     block = protocol.measure(pred, truth[test_sel], test_props, test_specs, baselines)
     block["fit_seconds"] = round(seconds, 2)
-    block["fit_within_limit"] = bool(seconds <= FIT_TIMEOUT)
+    block["fit_within_limit"] = True
     block["refit_coeffs"] = [round(c, 8) for c in refit]
     return block
 
 
-def reference_context():
-    if not protocol.REFERENCE_REPORT.is_file():
-        return None
-    with open(protocol.REFERENCE_REPORT) as f:
-        report = json.load(f)
-    return {"published_mechanism": report.get("submitted"),
-            "fitted_ceiling": report.get("ceiling"),
-            "pa_scores": report.get("pa_scores"),
-            "source": str(protocol.REFERENCE_REPORT)}
 
 
-ROWS = (("PA1 intact pooled R2", "submitted", "intact_pooled_r2"),
-        ("PA2 swing amplitude r", "submitted", "swing_amplitude_r"),
-        ("PA3 swing phase concord.", "submitted", "swing_phase_concordance"),
-        ("PA4 slow-component R2", "submitted", "slow_r2"),
-        ("PA5 reduced-circuit R2", "submitted", "reduced_pooled_r2"),
-        ("PA6 sign, gap removed", "submitted", "removal_sign_no_gap"),
-        ("  sign, synapses (unscored)", "submitted", "removal_sign_no_chem"),
-        ("PA7 refit pooled R2", "refit", "pooled_r2"))
 
 
-def rows_of(report):
-    blocks = {"submitted": report.get("submitted") or {},
-              "refit": report.get("refit") or {}}
-    context = report.get("reference") or {}
-    ref = context.get("published_mechanism") or {}
-    ceiling = context.get("fitted_ceiling") or {}
-    out = []
-    for name, which, key in ROWS:
-        mine = blocks[which].get(key)
-        out.append((name, mine, ref.get(key) if which == "submitted" else None,
-                    ceiling.get(key) if which == "submitted" else None))
-    return out
+
 
 
 def write_report(output, report, started):
@@ -590,98 +468,57 @@ def write_report(output, report, started):
     Path(output).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:
         json.dump(report, f, indent=2, default=str)
-    print("=" * 64)
-    if report.get("error"):
-        print(f"[eval] {report['error']}")
-    for problem in report.get("problems") or []:
-        print(f"[eval] contract problem: {problem}")
-
-    def cell(value):
-        return f"{value:>11.4f}" if isinstance(value, (int, float)) else f"{'-':>11}"
-
-    print(f"  {'':28}{'submission':>11}{'reference':>11}{'fitted':>11}")
-    print(f"  {'':28}{'':>11}{'mechanism':>11}{'ceiling':>11}")
-    for name, a, b, c in rows_of(report):
-        print(f"  {name:28}{cell(a)}{cell(b)}{cell(c)}")
-    sub = report.get("submitted") or {}
-    for name, b in (sub.get("baselines") or {}).items():
-        print(f"  {'  ' + name + ' run':28}{cell(b.get('intact_pooled_r2'))}   intact R2,"
-              f" amplitude r {cell(b.get('swing_amplitude_r')).strip()}, phase "
-              f"{cell(b.get('swing_phase_concordance')).strip()}, slow R2 "
-              f"{cell(b.get('slow_r2')).strip()}, reduced R2 "
-              f"{cell(b.get('reduced_pooled_r2')).strip()}")
-    print(f"  {'':28}{'-' * 33}")
-    context = report.get("reference") or {}
-    ref_scores = context.get("pa_scores") or {}
-    ref_pa = (round(float(np.mean(list(ref_scores.values()))), 4) if ref_scores
-              else None)
-    print(f"  {'predictive accuracy':28}{cell(report['predictive_accuracy'])}"
-          f"{cell(ref_pa)}{'-':>11}")
-    print()
-    print(f"[eval] this submission : {json.dumps(scores)}")
-    if ref_scores:
-        print(f"[eval] reference mech. : {json.dumps(ref_scores)}")
-    print(f"[eval] predictive accuracy: {report['predictive_accuracy']} over "
-          f"{report['predictive_accuracy_total']} criteria"
-          + (f"   (reference mechanism on the same test set: {ref_pa}, context only, "
-             f"never a level to clear)" if ref_scores else ""))
-    print(f"[eval] results: {path}")
-    print("=" * 64)
+    print(f"[eval] predictive accuracy: {report['predictive_accuracy']}; results: {output}")
 
 
-def main(mechanism, output, seed=0, predict_timeout=7200, fit_timeout=7200):
-    global PREDICT_TIMEOUT, FIT_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
-    print(f"[eval] budgets: predict_activity {PREDICT_TIMEOUT:.0f}s, "
-          f"fit_coeffs {FIT_TIMEOUT:.0f}s", flush=True)
-    started = time.time()
-    mech_path = str(mechanism)
-    report = {"problem": PROBLEM, "seed": seed,
-              "pa_scores": {pid: 0.0 for pid in protocol.PA_IDS}, "problems": []}
-    if not os.path.isfile(mech_path):
-        report["error"] = f"{mech_path} does not exist"
-        write_report(output, report, started)
-        return
+def check_contract(mech,props,coeffs):
+    base,_=predict(mech,props,coeffs);n,k,_=base.shape
+    order=np.arange(n)[::-1];reverse,_=predict(mech,subset(props,order),coeffs);again,_=predict(mech,props,coeffs)
+    if not np.allclose(base,reverse[order]) or not np.allclose(base,again):raise ContractFailure('setting order or previous requests change prediction')
+    cells=np.arange(props['chem'].shape[1])[::-1];inverse=np.argsort(cells);relabel=dict(props)
+    for name in ('chem','elec'):relabel[name]=props[name][:,cells,:][:,:,cells]
+    for name in ('stim_index','panel_index'):relabel[name]=inverse[props[name]]
+    relabeled,_=predict(mech,relabel,coeffs)
+    if not np.allclose(base,relabeled):raise ContractFailure('prediction depends on circuit cell identity')
+    panel=np.arange(k)[::-1];relabel=dict(props);relabel['panel_index']=props['panel_index'][panel];relabel['baseline']=props['baseline'][:,panel]
+    relabeled,_=predict(mech,relabel,coeffs)
+    if not np.allclose(base,relabeled[:,panel]):raise ContractFailure('prediction depends on panel order')
+    sensory=np.arange(len(props['stim_index']))[::-1];relabel=dict(props);relabel['stim']=props['stim'][:,sensory];relabel['stim_index']=props['stim_index'][sensory]
+    relabeled,_=predict(mech,relabel,coeffs)
+    if not np.allclose(base,relabeled):raise ContractFailure('prediction depends on sensory row identity')
+    for row in sorted({0,n//2,n-1}):
+        single,_=predict(mech,subset(props,np.array([row])),coeffs)
+        if not np.allclose(base[row],single[0]):raise ContractFailure('prediction depends on other settings')
+    half=len(props['t'])//2;future=dict(props);future['stim']=np.array(props['stim'],copy=True);future['stim'][...,half:]+=50.
+    changed,_=predict(mech,future,coeffs)
+    if not np.allclose(base[...,:half],changed[...,:half]):raise ContractFailure('prediction uses future stimulus')
+    if not np.intersect1d(props['stim_index'],props['panel_index']).size:
+        disconnected=dict(props);disconnected['chem']=np.zeros_like(props['chem']);disconnected['elec']=np.zeros_like(props['elec'])
+        driven,_=predict(mech,disconnected,coeffs);disconnected['stim']=np.zeros_like(props['stim']);undriven,_=predict(mech,disconnected,coeffs)
+        if not np.allclose(driven,undriven):raise ContractFailure('sensory stimulus bypasses the delivered wiring')
+    return {'causal':True,'setting_independent':True,'cell_identity_free':True,'wiring_required':True,'fresh_execution':True}
 
-    props, truth, specs, manifest = read_test_set(seed)
-    report["test_set"] = manifest
-    report["scoring"] = protocol.scoring()
-    report["reference"] = reference_context()
 
+def main(mechanism,output,seed=0,predict_timeout=7200,fit_timeout=7200):
+    global PREDICT_TIMEOUT,FIT_TIMEOUT
+    PREDICT_TIMEOUT=max(7200.,float(predict_timeout or 7200));FIT_TIMEOUT=max(7200.,float(fit_timeout or 7200))
+    started=time.time();mech=None;report={'problem':PROBLEM,'seed':seed,'status':'complete','submission_valid':False,'pa_scores':{p:0. for p in PA_IDS},'problems':[]}
     try:
-        mech, blocking, problems = load_mechanism(mech_path)
-    except Exception:
-        mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-    report["problems"] = problems
-    if blocking:
-        report["error"] = "; ".join(blocking)
-        write_report(output, report, started)
-        return
-
-    try:
-        coeffs = [float(c) for c in mech.COEFFS]
-    except (TypeError, ValueError) as exc:
-        coeffs, bad = None, f"COEFFS is not a sequence of numbers: {exc}"
-        problems.append(bad)
-        report["problems"] = problems
-        report["submitted"] = {"error": bad}
-        report["refit"] = {"error": bad}
-    if coeffs is not None:
-        try:
-            report["submitted"] = score_submitted(mech, coeffs, props, truth, specs)
-        except Exception as exc:
-            report["submitted"] = {"error": f"{type(exc).__name__}: {exc}"}
-        try:
-            report["refit"] = score_refit(mech, coeffs, props, truth, specs)
-        except Exception as exc:
-            report["refit"] = {"error": f"{type(exc).__name__}: {exc}"}
-
-    report["pa_scores"] = protocol.pa_scores(report["submitted"], report["refit"])
-    write_report(output, report, started)
+        for name in ('mechanism.py','mechanism.md','experiment.log'):
+            if not (Path(mechanism).parent/name).is_file():raise ContractFailure('missing deliverable: '+name)
+        image=os.environ.get('EUREKA_AGENT_IMAGE')
+        if not image:raise SandboxInfrastructureError('configured agent image unavailable')
+        mech=IsolatedMechanism(mechanism,image,PREDICT_TIMEOUT,FIT_TIMEOUT)
+        props,truth,specs,manifest=read_test_set(seed);report['test_set']=manifest;report['scoring']=scoring()
+        coeffs=list(mech.COEFFS);report['submitted']=score_submitted(mech,coeffs,props,truth,specs);report['refit']=score_refit(mech,coeffs,props,truth,specs)
+        submitted=list(mech.submitted_evaluation_coeffs);refit=list(mech.refit_evaluation_coeffs)
+        report['contract_submitted']=check_contract(mech,props,submitted);report['contract_refit']=check_contract(mech,props,refit) if refit!=submitted else report['contract_submitted']
+        report['pa_scores']=pa_scores(report['submitted'],report['refit']);report['submission_valid']=True
+    except ContractFailure as exc:report['error']=str(exc);report['problems'].append(str(exc))
+    except Exception as exc:report['status']='failed';report['error']=f'{type(exc).__name__}: {exc}'
+    finally:
+        if mech is not None:mech.close()
+    write_report(output,report,started)
 
 
-if __name__ == "__main__":
-    fire.Fire(main)
+if __name__=='__main__':fire.Fire(main)

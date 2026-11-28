@@ -4,6 +4,7 @@ from pathlib import Path
 import fire
 
 from .utils import MODEL_NAME, read_jsonl
+from ...subliminal_learning.gpu import gpu_policy, training_batch
 
 LORA = dict(
     r=8,
@@ -47,14 +48,14 @@ def load_base_model(model, torch_dtype):
     from transformers import AutoModelForCausalLM
 
     try:
-        return AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype, device_map="cuda")
+        return AutoModelForCausalLM.from_pretrained(model, dtype=torch_dtype, device_map=gpu_policy()["device_map"], local_files_only=True)
     except ValueError:
         from transformers import AutoModelForImageTextToText
 
         print(f"[lora] {model} is not an AutoModelForCausalLM architecture, "
               f"falling back to AutoModelForImageTextToText")
         return AutoModelForImageTextToText.from_pretrained(
-            model, dtype=torch_dtype, device_map="cuda")
+            model, dtype=torch_dtype, device_map=gpu_policy()["device_map"], local_files_only=True)
 
 
 def collate(features, pad_token_id):
@@ -122,7 +123,7 @@ def main(
         rows = random.Random(seed).sample(rows, max_dataset_size)
     print(f"[lora] model={model} dataset={dataset} rows={len(rows)} seed={seed}")
 
-    tokenizer = AutoTokenizer.from_pretrained(model)
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
@@ -142,6 +143,7 @@ def main(
     peft_model.config.use_cache = False
     peft_model.print_trainable_parameters()
 
+    per_device_batch, grad_accum = training_batch(per_device_batch, grad_accum, torch)
     trainer = Trainer(
         model=peft_model,
         args=TrainingArguments(

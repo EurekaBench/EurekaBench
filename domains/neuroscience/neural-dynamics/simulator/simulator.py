@@ -1,5 +1,9 @@
 import importlib
 import json
+import math
+import secrets
+import stat
+import sys
 import os
 import re
 import shutil
@@ -19,8 +23,8 @@ STIMULUS_KINDS = {"pulse", "sine"}
 MAX_DURATION_MS = 20000.0
 MAX_AMPLITUDE_PA = 1000.0
 
-BODY_SANDBOX_ENV = "NEURO_BODY_SANDBOX"
-BODY_MAX_DURATION_MS = 200.0
+READERS = frozenset({"cect.readers.SpreadsheetDataReader",
+                     "cect.readers.UpdatedSpreadsheetDataReader2"})
 
 
 def coerce(value, name, kind):
@@ -36,19 +40,92 @@ def coerce(value, name, kind):
     raise ValueError(f"{name} must be a JSON {kind.__name__}")
 
 
+def finite_number(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number")
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{name} must be a finite number") from error
+    if not math.isfinite(result):
+        raise ValueError(f"{name} must be a finite number")
+    return result
+
+
+def validate_param_overrides(values):
+    for key, value in values.items():
+        if not isinstance(key, str) or not key or len(key) > 512:
+            raise ValueError("bioparameter names must be bounded nonempty strings")
+        if key == "custom_component_type_gate_overrides":
+            raise ValueError("custom component definitions are outside this network API")
+        if key == "mirrored_elec_conn_params":
+            if not isinstance(value, dict):
+                raise ValueError("mirrored_elec_conn_params must be a JSON object")
+            if any(k in ("mirrored_elec_conn_params", "custom_component_type_gate_overrides") for k in value):
+                raise ValueError("nested special parameter overrides are not supported")
+            validate_param_overrides(value)
+        elif isinstance(value, str):
+            if len(value) > 256 or not re.fullmatch(
+                    r"\s*[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?(?:\s*[A-Za-z][A-Za-z0-9_]*)?\s*", value):
+                raise ValueError("bioparameter values must be bounded numerical unit strings")
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            finite_number(value, "param_overrides." + key)
+        else:
+            raise ValueError("bioparameter values must be numerical values or unit strings")
+
+
 class C302Simulator:
     def __init__(self, export_dir=".", export_prefix=None, work_dir=None):
         import c302
 
         self.c302 = c302
-        self.export_dir = Path(export_dir)
+        self.export_dir = Path(export_dir).absolute()
         self.export_dir.mkdir(parents=True, exist_ok=True)
+        self.export_fd = os.open(self.export_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.export_prefix = export_prefix or str(self.export_dir)
-        self.work_dir = Path(work_dir or tempfile.mkdtemp(prefix="c302_sim_"))
+        self.work_dir = Path(work_dir or tempfile.mkdtemp(prefix="c302_sim_")).absolute()
         self.work_dir.mkdir(parents=True, exist_ok=True)
+        if self.work_dir.is_symlink():
+            os.close(self.export_fd)
+            raise ValueError("simulator work directory cannot be a symlink")
         self.data_reader = c302.DEFAULT_DATA_READER
+        if self.data_reader not in READERS:
+            os.close(self.export_fd)
+            raise RuntimeError("installed c302 default reader differs from the pinned protocol")
         self.neuron_names = None
         self.muscle_names = None
+
+    def _export(self, filename, writer):
+        """Anchor writes to the session directory inode, never to agent symlinks."""
+        current = os.stat(self.export_dir, follow_symlinks=False)
+        anchored = os.fstat(self.export_fd)
+        if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (anchored.st_dev, anchored.st_ino):
+            raise ValueError("session observations directory was replaced")
+        try:
+            previous = os.stat(filename, dir_fd=self.export_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            previous = None
+        if previous is not None and (not stat.S_ISREG(previous.st_mode) or previous.st_nlink != 1):
+            raise ValueError("output must not be a symlink, hard link, directory or special file")
+        temporary = ".export-" + secrets.token_hex(16) + ".tmp"
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=self.export_fd)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                writer(stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, filename, src_dir_fd=self.export_fd, dst_dir_fd=self.export_fd)
+        finally:
+            try:
+                os.unlink(temporary, dir_fd=self.export_fd)
+            except FileNotFoundError:
+                pass
+
+    def close(self):
+        if getattr(self, "export_fd", None) is not None:
+            os.close(self.export_fd)
+            self.export_fd = None
 
     def load_names(self):
         if self.neuron_names is None:
@@ -60,8 +137,8 @@ class C302Simulator:
 
     def check_name(self, output_name):
         name = str(output_name)
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-            raise ValueError("output_name may only contain letters, digits, '.', '_', '-'")
+        if name in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name):
+            raise ValueError("output_name must be a single safe name of at most 128 ASCII characters, excluding . and ..")
         return name
 
     def conn_record(self, conn):
@@ -83,9 +160,8 @@ class C302Simulator:
             "neuron_to_muscle_connections": [self.conn_record(c) for c in muscle_conns
                                              if c.post_cell in muscles],
         }
-        out_path = self.export_dir / f"{name}.json"
-        with open(out_path, "w") as f:
-            json.dump(payload, f, indent=1)
+        self._export(f"{name}.json", lambda stream: stream.write(
+            json.dumps(payload, indent=1, allow_nan=False).encode("utf-8")))
         return {"file": f"{self.export_prefix}/{name}.json",
                 "n_neurons": len(payload["neurons"]),
                 "n_muscles": len(payload["muscles"]),
@@ -110,6 +186,9 @@ class C302Simulator:
             cell = str(stim["cell"])
             if cell not in allowed:
                 raise ValueError(f"stimulated cell {cell!r} is not an included cell")
+            for field in ("delay_ms", "duration_ms", "amplitude_pa", "period_ms", "phase_rad"):
+                if field in stim:
+                    finite_number(stim[field], "stimulus." + field)
             if float(stim["delay_ms"]) < 0 or float(stim["duration_ms"]) <= 0:
                 raise ValueError("stimulus delay_ms must be >= 0 and duration_ms > 0")
             if abs(float(stim["amplitude_pa"])) > MAX_AMPLITUDE_PA:
@@ -125,21 +204,17 @@ class C302Simulator:
                          connection_number_override=None, connection_number_scaling=None,
                          connection_polarity_override=None, param_overrides=None,
                          data_reader=None, output_name="sim1"):
-        import neuroml.writers as writers
-        from neuroml import SineGenerator
-        from pyneuroml import pynml
-
         name = self.check_name(output_name)
         parameter_set = str(parameter_set)
         if parameter_set not in PARAMETER_SETS:
             raise ValueError(f"parameter_set must be one of {list(PARAMETER_SETS)}")
-        duration = float(duration)
-        dt = float(dt)
+        duration = finite_number(duration, "duration")
+        dt = finite_number(dt, "dt")
         if not (0 < duration <= MAX_DURATION_MS):
             raise ValueError(f"duration (ms) must be in (0, {MAX_DURATION_MS:g}]")
         if not (0.01 <= dt <= 1.0):
             raise ValueError("dt (ms) must be in [0.01, 1.0]")
-        save_every_ms = dt if save_every_ms is None else float(save_every_ms)
+        save_every_ms = dt if save_every_ms is None else finite_number(save_every_ms, "save_every_ms")
         if save_every_ms < dt:
             raise ValueError("save_every_ms must be >= dt")
 
@@ -156,16 +231,10 @@ class C302Simulator:
         polarity_override = coerce(connection_polarity_override,
                                    "connection_polarity_override", dict)
         param_overrides = coerce(param_overrides, "param_overrides", dict) or {}
-        for key, value in param_overrides.items():
-            if key == "mirrored_elec_conn_params":
-                if not isinstance(value, dict):
-                    raise ValueError("param_overrides.mirrored_elec_conn_params must be "
-                                     "a JSON object")
-            elif isinstance(value, (dict, list)):
-                raise ValueError(f"param_overrides[{key!r}] must be a string with a unit")
+        validate_param_overrides(param_overrides)
         reader = self.data_reader if data_reader is None else str(data_reader)
-        if not reader.startswith("cect.readers."):
-            raise ValueError("data_reader must be a module name 'cect.readers.<Reader>'")
+        if reader not in READERS:
+            raise ValueError(f"data_reader must be one of {sorted(READERS)}")
         if reader != self.data_reader:
             cells_known, _ = self.c302.get_cell_names_and_connection(reader)
             _, muscles_known, _ = self.c302.get_cell_muscle_names_and_connection(reader)
@@ -181,9 +250,9 @@ class C302Simulator:
         if unknown:
             raise ValueError(f"unknown muscle names in muscles: {unknown}")
         if number_override is not None:
-            number_override = {k: float(v) for k, v in number_override.items()}
+            number_override = {k: finite_number(v, "connection_number_override") for k, v in number_override.items()}
         if number_scaling is not None:
-            number_scaling = {k: float(v) for k, v in number_scaling.items()}
+            number_scaling = {k: finite_number(v, "connection_number_scaling") for k, v in number_scaling.items()}
         if polarity_override is not None:
             bad = {k: v for k, v in polarity_override.items() if v not in POLARITY_VALUES}
             if bad:
@@ -192,12 +261,27 @@ class C302Simulator:
         stimulated = self.check_stimuli(
             stimuli, (set(neuron_names) if cells is None else set(cells)) | set(muscles))
 
+        # This directory is private host scratch, never named by the agent or exported.
+        run_dir = Path(tempfile.mkdtemp(prefix="network-", dir=self.work_dir))
+        try:
+            return self._run_network(run_dir, name, parameter_set, reader, cells, muscles, stimuli,
+                                     keep_only_connections, remove_connections, number_override,
+                                     number_scaling, polarity_override, param_overrides, duration,
+                                     dt, save_every_ms, stimulated)
+        finally:
+            shutil.rmtree(run_dir)
+
+    def _run_network(self, run_dir, name, parameter_set, reader, cells, muscles, stimuli,
+                     keep_only_connections, remove_connections, number_override,
+                     number_scaling, polarity_override, param_overrides, duration,
+                     dt, save_every_ms, stimulated):
+        import neuroml.writers as writers
+        from neuroml import SineGenerator
+        from pyneuroml import pynml
+
         module = importlib.import_module(f"c302.parameters_{parameter_set}")
         params = module.ParameterisedModel()
         net_id = f"net_{name}"
-        run_dir = self.work_dir / name
-        run_dir.mkdir(parents=True, exist_ok=True)
-
         t0 = time.time()
         nml_doc = self.c302.generate(
             net_id, params, data_reader=reader,
@@ -253,8 +337,7 @@ class C302Simulator:
             if quantity == "v":
                 arr = arr * 1000.0
             data[f"{quantity}_{parts[0]}"] = arr
-        out_path = self.export_dir / f"{name}.npz"
-        np.savez(out_path, **data)
+        self._export(f"{name}.npz", lambda stream: np.savez(stream, **data))
 
         units = {"t": "ms", "v_<CELL>": "mV"}
         for quantity in sorted({k.split("_")[0] for k in data
@@ -276,48 +359,37 @@ class C302Simulator:
             "seconds": round(time.time() - t0, 1),
         }
 
-    def simulate_body(self, duration_ms=50.0, output_name="body1"):
-        name = self.check_name(output_name)
-        duration = float(duration_ms)
-        if not (0 < duration <= BODY_MAX_DURATION_MS):
-            raise ValueError(f"duration_ms must be in (0, {BODY_MAX_DURATION_MS:g}]")
-        sandbox = os.environ.get(BODY_SANDBOX_ENV, "")
-        if not sandbox or not Path(sandbox, "home", "ow").is_dir():
-            raise RuntimeError("the whole-worm body simulator is not installed on this "
-                               "host, so simulate_body is unavailable in this session")
-        run_dir = self.work_dir / f"body_{name}"
-        shared = run_dir / "shared"
-        shutil.rmtree(run_dir, ignore_errors=True)
-        shared.mkdir(parents=True)
-        Path(sandbox, "home", "ow", "shared").mkdir(parents=True, exist_ok=True)
-        cmd = ["apptainer", "exec", "--cleanenv", "--pid", "--writable", "--no-home",
-               "--bind", f"{shared}:/home/ow/shared",
-               "--env", "OW_OUT_DIR=/home/ow/shared",
-               "--env", f"DURATION={duration:g}",
-               "--env", "DISPLAY=:44", "--pwd", "/home/ow", sandbox,
-               "bash", "-c", "export HOME=/home/ow && python3 master_openworm.py"]
-        t0 = time.time()
-        with open(run_dir / "body_sim.log", "w") as log:
-            subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT)
-        reports = sorted((shared / "output").glob("*/report.json")) \
-            if (shared / "output").is_dir() else []
-        if not reports:
-            with open(run_dir / "body_sim.log") as f:
-                tail = f.read()[-3000:]
-            raise RuntimeError(f"the body simulation produced no report; log tail:\n{tail}")
-        with open(reports[-1]) as f:
-            report = json.load(f)
-        # the whole output directory of the run, exactly as OpenWorm wrote it
-        dest = self.export_dir / name
-        shutil.rmtree(dest, ignore_errors=True)
-        shutil.move(str(reports[-1].parent), str(dest))
-        shutil.rmtree(run_dir, ignore_errors=True)
-        return {"directory": f"{self.export_prefix}/{name}",
-                "files": sorted(p.name for p in dest.iterdir()),
-                "duration_ms": duration,
-                "report": report,
-                "seconds": round(time.time() - t0, 1)}
+
+class VerifierBridge:
+    """Only a fresh verifier service receives a bridge key or evaluator endpoint."""
+    def __init__(self, simulator, export_dir, work_dir, key):
+        self.simulator = simulator
+        self.workspace = Path(export_dir).parent.resolve()
+        self.work_dir = Path(work_dir).resolve()
+        self.key = key
+
+    def __getattr__(self, name):
+        return getattr(self.simulator, name)
+
+    def evaluate(self, key, inputs):
+        if not isinstance(key, str) or not secrets.compare_digest(key, self.key):
+            raise ValueError("request rejected")
+        if inputs != {"mechanisms": "/workspace/mechanisms"}:
+            raise ValueError("expected only /workspace/mechanisms")
+        tests = Path(os.environ["EUREKA_SESSION"]) / "tests"
+        with tempfile.TemporaryDirectory(prefix="evaluation-", dir=self.work_dir) as folder:
+            output = Path(folder) / "results.json"
+            subprocess.run([sys.executable, str(tests / "evaluate.py"),
+                            "--mechanism", str(self.workspace / "mechanisms/mechanism.py"),
+                            "--output", str(output), "--image", os.environ["EUREKA_AGENT_IMAGE"]],
+                           cwd=tests, check=True)
+            return json.loads(output.read_text())
 
 
-Simulator = C302Simulator
-COMMANDS = ("get_connectome", "simulate_network", "simulate_body")
+def Simulator(export_dir=".", export_prefix=None, work_dir=None, bridge_key=""):
+    simulator = C302Simulator(export_dir, export_prefix, work_dir)
+    return VerifierBridge(simulator, export_dir, simulator.work_dir, bridge_key) if bridge_key else simulator
+
+
+COMMANDS = ("get_connectome", "simulate_network")
+VERIFIER_COMMANDS = COMMANDS + ("evaluate",)

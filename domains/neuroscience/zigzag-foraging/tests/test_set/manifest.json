@@ -292,7 +292,7 @@
     ]
   },
   "scoring": {
-    "rule": "(m - b) / (1 - b), clipped to [0, 1], where m is the measure the criterion is read on and b is the larger of what the two reduced runs reach on the same cases, never taken below the value the measure holds when the prediction carries no information",
+    "rule": "(m - b) / (1 - b), clipped to [0, 1], where m is the measure the criterion is read on and b is the fixed no-information floor: 0.5 for PA6 sign agreement and 0 for the other PA criteria. Reduced runs are recorded as diagnostics and do not set the score floor",
     "no_information": {
       "pooled_r2": 0.0,
       "intact_pooled_r2": 0.0,

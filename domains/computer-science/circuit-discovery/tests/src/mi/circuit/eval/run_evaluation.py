@@ -1,4 +1,5 @@
 import math
+import sys
 import os
 import pickle
 import torch
@@ -9,6 +10,7 @@ from transformer_lens import HookedTransformer
 from huggingface_hub import hf_hub_download
 
 from eap.graph import Graph
+from src.mi.circuit.method_sandbox import validate_circuit
 from MIB_circuit_track.metrics import get_metric
 from MIB_circuit_track.utils import TASKS_TO_HF_NAMES, MODEL_NAME_TO_FULLNAME, COL_MAPPING
 from MIB_circuit_track.dataset import HFEAPDataset
@@ -18,7 +20,10 @@ import json
 from src.mi.utils import patch_transformer_lens_rope_theta
 
 
-TL_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+from src.mi.circuit.gpu import gpu_policy
+
+TL_POLICY = gpu_policy(torch)
+TL_DEVICE = TL_POLICY["device"]
 
 # transformers 5 vs transformer_lens 2.17: must run before any from_pretrained
 patch_transformer_lens_rope_theta()
@@ -124,13 +129,13 @@ if __name__ == "__main__":
         if model_name in ("qwen2.5", "gemma2", "llama3"):
             model = HookedTransformer.from_pretrained(MODEL_NAME_TO_FULLNAME[model_name],
                                                     attn_implementation="eager", torch_dtype=torch.bfloat16,
-                                                    device=TL_DEVICE)
+                                                    device=TL_DEVICE, n_devices=TL_POLICY["n_devices"], local_files_only=True)
         elif model_name == "interpbench":
             model = load_interpbench_model()
             reference_graph = Graph.from_json(
                 hf_hub_download("mib-bench/interpbench", filename="interpbench_graph.json"))
         else:
-            model = HookedTransformer.from_pretrained(MODEL_NAME_TO_FULLNAME[model_name], device=TL_DEVICE)
+            model = HookedTransformer.from_pretrained(MODEL_NAME_TO_FULLNAME[model_name], device=TL_DEVICE, n_devices=TL_POLICY["n_devices"], local_files_only=True)
         model.cfg.use_split_qkv_input = True
         model.cfg.use_attn_result = True
         model.cfg.use_hook_mlp_in = True
@@ -148,6 +153,11 @@ if __name__ == "__main__":
 
             print(f"Loading circuit from {p}")
             if p.endswith('.json'):
+                try:
+                    validate_circuit(p, model, Graph.from_model(model))
+                except ValueError as exc:
+                    print(f"[invalid submission] {exc}", flush=True)
+                    sys.exit(3)
                 graph = Graph.from_json(p)
             elif p.endswith('.pt'):
                 graph = Graph.from_pt(p)
@@ -221,4 +231,3 @@ if __name__ == "__main__":
                           **json_d}
             with open(f"{output_path}/{pkl_name.replace('.pkl', '.json')}", "w") as jf:
                 json.dump(json_d, jf, indent=2)
-

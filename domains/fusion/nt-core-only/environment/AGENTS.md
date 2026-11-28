@@ -201,3 +201,5 @@ are solved triggers a fresh compilation. The recorded runs took 15 to 40 seconds
 `simulate` returns the wall clock and the number of timesteps it took, which together tell
 you whether a configuration is expensive because the model is expensive or because the
 timestep collapsed.
+
+General web search is available through your agent's web tool with source literature filtered. The executable numerical API and limits are in `/workspace/mechanism_api.json`.

@@ -1,2 +1,3 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 exec python3 /opt/eurekabench/verify.py

@@ -35,12 +35,6 @@ scientific_constraints:
   - id: SC8
     criterion: Black holes grow from the same gas supply as their host galaxies, so a change that raises the amplitude leaves some signature in the host population rather than acting on the black holes alone.
     source: 'A general assumption of galaxy formation is that a black hole and its host share one gas supply and one feedback cycle. The task specification ties the weak background to the models that "reproduce the observed galaxies". The signature is not required to be in any particular galaxy statistic: the reference study itself reports a seeding variation that raises the amplitude while the stellar mass function stays intact and the gas is redistributed, so a mechanism that finds the same is not in conflict with this assumption.'
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines PROPERTIES, STATISTICS, COEFFS, compute_statistics, predict_agwb and fit_coeffs, and predicts every simulation from that simulation's own statistics with one deterministic computation, using at most 8 statistics and at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

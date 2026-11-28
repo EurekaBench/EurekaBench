@@ -1,6 +1,8 @@
 import json
 import os
 import re
+import stat
+import secrets
 import shutil
 import subprocess
 import sys
@@ -56,7 +58,7 @@ def coil_weight_of(name):
 
 def check_name(output_name):
     name = str(output_name)
-    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+    if name in (".","..") or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
         raise ValueError("output_name may only contain letters, digits, '.', '_', '-'")
     return name
 
@@ -78,8 +80,29 @@ def coerce(value, name, kind):
     raise ValueError(f"{name} must be a JSON {kind.__name__}")
 
 
+def validate_netcdf_references(path):
+    """Do not let a session file refer to any other host file."""
+    with open(path,"rb") as stream:magic=stream.read(8)
+    if magic[:4] in (b"CDF\x01",b"CDF\x02",b"CDF\x05"):return
+    import h5py
+    with h5py.File(path,"r") as handle:
+        seen=set()
+        def inspect(group):
+            address=h5py.h5o.get_info(group.id).addr
+            if address in seen:return
+            seen.add(address)
+            for name in group:
+                if not isinstance(group.get(name,getlink=True),h5py.HardLink):
+                    raise ValueError("NetCDF/HDF5 links to other objects/files are forbidden")
+                child=group[name]
+                if isinstance(child,h5py.Group):inspect(child)
+                elif child.is_virtual or child.external:
+                    raise ValueError("external/virtual NetCDF storage is forbidden")
+        inspect(handle)
+
+
 class ToraxSimulator:
-    def __init__(self, export_dir=".", export_prefix=None, qlk_exec_path=None):
+    def __init__(self, export_dir=".", export_prefix=None, qlk_exec_path=None, work_dir=None):
         import torax
 
         self.torax = torax
@@ -90,9 +113,76 @@ class ToraxSimulator:
             os.environ["TORAX_QLK_EXEC_PATH"] = str(qlk_exec_path)
         self.registered = False
         self.registration = {}
+        self.work_dir=Path(work_dir or tempfile.mkdtemp(prefix="nt-edge-private-"))
+        self.work_dir.mkdir(parents=True,exist_ok=True)
 
     def check_name(self, output_name):
-        return check_name(output_name)
+        name = str(output_name)
+        if name in (".","..") or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+            raise ValueError("output_name may only contain letters, digits, '.', '_', '-'")
+        for suffix in (".json", ".nc"):
+            if (self.export_dir / f"{name}{suffix}").is_symlink():
+                raise ValueError("output_name must not refer to a symbolic link")
+        return name
+
+    def publish(self, staged, name):
+        # Pin the real export directory and atomically replace the destination.
+        # Following a caller-created symlink must never write a host file.
+        descriptor = os.open(self.export_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.replace(staged, name, dst_dir_fd=descriptor)
+        finally:
+            os.close(descriptor)
+
+    def write_json(self, name, payload):
+        with tempfile.TemporaryDirectory(dir=self.work_dir, prefix="export-") as stage:
+            path = Path(stage) / name
+            path.write_text(json.dumps(payload, indent=1, default=str))
+            self.publish(path, name)
+
+    def snapshot_observation(self, value):
+        path = self.observation_path(value)
+        descriptor = os.open(self.export_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            file_descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+        finally:
+            os.close(descriptor)
+        info=os.fstat(file_descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink!=1:
+            os.close(file_descriptor)
+            raise ValueError("observation must be a single-link regular file")
+        target = Path(tempfile.mkdtemp(dir=self.work_dir, prefix="input-")) / path.name
+        with os.fdopen(file_descriptor, "rb") as source, target.open("wb") as destination:
+            shutil.copyfileobj(source, destination)
+        try:
+            if target.suffix==".nc":validate_netcdf_references(target)
+        except BaseException:
+            shutil.rmtree(target.parent)
+            raise
+        return target
+
+    def observation_path(self, value):
+        """Resolve only files exported by this trial, never arbitrary host paths."""
+        path = Path(str(value))
+        prefix = Path(self.export_prefix)
+        if path.is_absolute():
+            try:
+                relative = path.relative_to(prefix)
+            except ValueError:
+                try:
+                    relative = path.relative_to(self.export_dir)
+                except ValueError:
+                    raise ValueError("file must be an observation of this run") from None
+        else:
+            relative = path
+        if len(relative.parts) != 1 or relative.name in (".", ".."):
+            raise ValueError("file must name one observation, without directories")
+        candidate = self.export_dir / relative.name
+        if candidate.is_symlink() or not candidate.resolve().is_relative_to(self.export_dir.resolve()):
+            raise ValueError("observation links outside this run are not permitted")
+        if candidate.suffix not in (".nc",".eqdsk",".geqdsk") or not candidate.is_file():
+            raise ValueError("file must name an existing observation from this run")
+        return candidate
 
     def register_external_models(self):
         # qualikiz is not in the default config union and its import needs qualikiz_tools
@@ -152,8 +242,7 @@ class ToraxSimulator:
             except Exception:
                 payload[f"{section}_options"] = None
         out_path = self.export_dir / f"{name}.json"
-        with open(out_path, "w") as handle:
-            json.dump(payload, handle, indent=1, default=str)
+        self.write_json(f"{name}.json",payload)
         payload["file"] = f"{self.export_prefix}/{name}.json"
         return payload
 
@@ -181,8 +270,7 @@ class ToraxSimulator:
                               if field.default is not None else None}
             payload[getattr(model, "__name__", str(model))] = entry
         out_path = self.export_dir / f"{name}.json"
-        with open(out_path, "w") as handle:
-            json.dump(payload, handle, indent=1, default=str)
+        self.write_json(f"{name}.json",payload)
         return {"file": f"{self.export_prefix}/{name}.json",
                 "section": section, "variants": list(payload)}
 
@@ -228,12 +316,7 @@ class ToraxSimulator:
         import xarray as xr
 
         name = self.check_name(output_name)
-        # the caller names the file as it sees it, which may be a path inside a container
-        path = Path(str(file))
-        if not path.is_file():
-            path = self.export_dir / path.name
-        if not path.is_file():
-            raise ValueError(f"no simulation output at {path}")
+        path = self.snapshot_observation(file)
         variables = coerce(variables, "variables", list)
         tree = xr.open_datatree(path)
         wanted, payload = variables, {}
@@ -246,9 +329,9 @@ class ToraxSimulator:
                 if "time" in array.dims and time_index is not None:
                     array = array.isel(time=int(time_index))
                 payload[key] = np.asarray(array).tolist()
-        out_path = self.export_dir / f"{name}.json"
-        with open(out_path, "w") as handle:
-            json.dump(payload, handle, default=str)
+        tree.close()
+        shutil.rmtree(path.parent)
+        self.write_json(f"{name}.json", payload)
         return {"file": f"{self.export_prefix}/{name}.json",
                 "variables": sorted(payload), "time_index": time_index}
 
@@ -599,11 +682,39 @@ class BallooningSimulator:
 
 
 class EdgeSimulator:
-    def __init__(self, export_dir=".", export_prefix=None, qlk_exec_path=None, mesh_file=None,
-                 gpec_project=None, julia="julia", nthreads=4):
-        self.torax = ToraxSimulator(export_dir, export_prefix, qlk_exec_path)
-        self.equil = EquilibriumSimulator(export_dir, export_prefix, mesh_file, nthreads)
-        self.stability = BallooningSimulator(export_dir, export_prefix, gpec_project, julia)
+    def __init__(self, export_dir=".", export_prefix=None, qlk_exec_path=None, mesh_file=None, gpec_project=None, julia="julia", nthreads=4, work_dir=None):
+        self.work_dir=Path(work_dir or tempfile.mkdtemp(prefix="nt-edge-private-"));self.work_dir.mkdir(parents=True,exist_ok=True)
+        self.torax=ToraxSimulator(export_dir,export_prefix,qlk_exec_path,work_dir=self.work_dir)
+        self.equil=EquilibriumSimulator(export_dir,export_prefix,mesh_file,nthreads)
+        self.equil.mesh_dir=str(self.work_dir/"meshes")
+        self.stability=BallooningSimulator(export_dir,export_prefix,gpec_project,julia)
+
+    def _input(self, value, stage):
+        source=self.torax.snapshot_observation(value)
+        try:
+            target=Path(stage)/source.name;shutil.copy2(source,target)
+            return target
+        finally:shutil.rmtree(source.parent)
+
+    def _config_inputs(self,value,stage,key=""):
+        if isinstance(value,dict):return {k:self._config_inputs(v,stage,k) for k,v in value.items()}
+        if isinstance(value,list):return [self._config_inputs(v,stage,key) for v in value]
+        if isinstance(value,str) and value:
+            lower=key.lower()
+            directory=lower in ("directory","dir") or lower.endswith(("_directory","_dir"))
+            path_field=lower in ("file","path","filename") or lower.endswith(("_file","_path","_filename"))
+            if "://" in value or value.lower().startswith(("file:","data:")):raise ValueError("remote/embedded file inputs are forbidden")
+            if directory:
+                if value not in (self.torax.export_prefix,str(self.torax.export_dir)):raise ValueError("directory must be this session's observations")
+                return str(stage)
+            if path_field or value.startswith(("/","~")) or ".." in Path(value).parts:return str(self._input(value,stage))
+        return value
+
+    def _publish_files(self,stage,names):
+        for name in names:
+            path=Path(stage)/name
+            if path.is_symlink() or not path.is_file():raise RuntimeError(f"trusted solver wrote no regular {name}")
+            self.torax.publish(path,name)
 
     def register_external_models(self):
         self.torax.register_external_models()
@@ -618,56 +729,86 @@ class EdgeSimulator:
         # the name of the machine mesh, never the path it sits at on the host
         payload["tokamaker_mesh"] = os.path.basename(self.equil.mesh_file or "") or None
         payload["gpec_numerics"] = dict(GPEC)
-        with open(self.torax.export_dir / f"{name}.json", "w") as handle:
-            json.dump({k: v for k, v in payload.items() if k != "file"}, handle, indent=1,
-                      default=str)
+        self.torax.write_json(f"{name}.json",{k:v for k,v in payload.items() if k!="file"})
         return payload
 
     def config_schema(self, section, output_name="schema"):
         return self.torax.config_schema(section, output_name)
 
-    def simulate(self, config, output_name="run1", progress_bar=False,
-                 log_timestep_info=False, max_steps=0):
-        return self.torax.simulate(config, output_name, progress_bar, log_timestep_info,
-                                   max_steps)
+    def simulate(self, config, output_name="run1", progress_bar=False, log_timestep_info=False, max_steps=0):
+        name=check_name(output_name)
+        with tempfile.TemporaryDirectory(prefix="simulate-",dir=self.work_dir) as folder:
+            cfg=self._config_inputs(coerce(config,"config",dict) or {},folder)
+            result=self.torax.simulate(cfg,name,progress_bar,log_timestep_info,max_steps,out_dir=folder)
+            self._publish_files(folder,[name+".nc"])
+            return result
 
     def read(self, file, variables=None, time_index=-1, output_name="read1"):
         return self.torax.read(file, variables, time_index, output_name)
 
     def equilibrium(self, config, output_name="equilibrium1"):
-        return self.equil.equilibrium(config, output_name)[0]
+        name=check_name(output_name)
+        with tempfile.TemporaryDirectory(prefix="equilibrium-",dir=self.work_dir) as folder:
+            result,_=self.equil.equilibrium(config,name,out_dir=folder)
+            self._publish_files(folder,[name+".geqdsk",name+".json"])
+            return result
 
-    def ballooning(self, file, both=False, output_name="ballooning1", timeout=DEFAULT_TIMEOUT_S,
-                   max_alpha_scale=None):
-        return self.stability.ballooning(file, both, output_name, timeout,
-                                         max_alpha_scale=max_alpha_scale)
+    def ballooning(self, file, both=False, output_name="ballooning1", timeout=DEFAULT_TIMEOUT_S, max_alpha_scale=None):
+        name=check_name(output_name)
+        if not np.isfinite(float(timeout)) or float(timeout)<=0:raise ValueError("timeout must be positive and finite")
+        if max_alpha_scale is not None and (not np.isfinite(float(max_alpha_scale)) or float(max_alpha_scale)<=0):raise ValueError("max_alpha_scale must be positive and finite")
+        with tempfile.TemporaryDirectory(prefix="ballooning-",dir=self.work_dir) as folder:
+            path=self._input(file,folder)
+            result=self.stability.ballooning(str(path),both,name,timeout,out_dir=folder,max_alpha_scale=max_alpha_scale)
+            self._publish_files(folder,[name+".json"])
+            return result
 
     def run(self, config, output_name="run1"):
-        import coupled
-
-        name = check_name(output_name)
-        config = coerce(config, "config", dict) or {}
-        # as for the stability command, the working files stay outside the export directory
-        workdir = Path(tempfile.mkdtemp(prefix=f"run_{name}_"))
-        try:
-            summary = coupled.run_setting(config, self, name, workdir, reveal=False)
-            coupled.publish(summary, name, workdir, self.torax.export_dir)
-        finally:
-            shutil.rmtree(workdir, ignore_errors=True)
-        prefix = self.torax.export_prefix
-        return {"summary": f"{prefix}/{name}.json",
-                "equilibrium": f"{prefix}/{name}_eq.geqdsk",
-                "run": f"{prefix}/{name}_run.nc",
-                "sim_error": summary["sim_error"],
-                "edge": {key: round(float(v), 4) for key, v in summary["truth"].items()},
-                "seconds": summary["timing"]["total"]}
+        import backend
+        name=check_name(output_name);config=coerce(config,"config",dict) or {}
+        with tempfile.TemporaryDirectory(prefix="run-",dir=self.work_dir) as folder:
+            summary=backend.run_setting(config,self,name,Path(folder),reveal=False)
+            names=[pattern.format(name=name) for pattern in backend.FINAL_FILES if (Path(folder)/pattern.format(name=name)).is_file()]
+            self._publish_files(folder,names)
+        prefix=self.torax.export_prefix
+        return {"summary":f"{prefix}/{name}.json","equilibrium":f"{prefix}/{name}_eq.geqdsk","run":f"{prefix}/{name}_run.nc","sim_error":summary["sim_error"],"edge":{k:round(float(v),4) for k,v in summary["truth"].items()},"seconds":summary["timing"]["total"]}
 
 
 PROTOCOL = "rest"
+VERIFIER_COMMANDS = COMMANDS + ("evaluate",)
 
 
-def Simulator(export_dir, export_prefix, work_dir):
-    simulator = EdgeSimulator(export_dir=export_dir, export_prefix=export_prefix,
-                              nthreads=int(os.environ.get("FUSION_OFT_THREADS", "4")))
+def Simulator(export_dir,export_prefix,work_dir,bridge_key=""):
+    import jax
+    import jax.numpy as jnp
+    jnp.zeros(1).block_until_ready()
+    if jax.default_backend()!="gpu":raise RuntimeError("nt-edge requires a CUDA GPU")
+    simulator=EdgeSimulator(export_dir=export_dir,export_prefix=export_prefix,work_dir=work_dir,nthreads=int(os.environ.get("FUSION_OFT_THREADS","4")))
     simulator.register_external_models()
-    return simulator
+    return VerifierBridge(simulator,export_dir,work_dir,bridge_key) if bridge_key else simulator
+
+
+class VerifierBridge:
+    """The key and evaluate endpoint exist only on the verifier's fresh server."""
+    def __init__(self, simulator, export_dir, work_dir, key):
+        self.simulator = simulator
+        self.workspace = Path(export_dir).parent.resolve()
+        self.work_dir = Path(work_dir)
+        self.key = key
+
+    def __getattr__(self, name):
+        return getattr(self.simulator, name)
+
+    def evaluate(self, key, inputs):
+        if not isinstance(key, str) or not secrets.compare_digest(key, self.key):
+            raise ValueError("request rejected")
+        if not isinstance(inputs, dict) or inputs != {"mechanisms": "/workspace/mechanisms"}:
+            raise ValueError("expected only /workspace/mechanisms")
+        tests = Path(os.environ["EUREKA_SESSION"]) / "tests"
+        output = self.work_dir / "evaluation" / "results.json"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        command = [sys.executable, str(tests / "evaluate.py"),
+                   "--mechanism", str(self.workspace / "mechanisms" / "mechanism.py"),
+                   "--output", str(output), "--image", os.environ["EUREKA_AGENT_IMAGE"]]
+        subprocess.run(command, cwd=tests, check=True)
+        return json.loads(output.read_text())

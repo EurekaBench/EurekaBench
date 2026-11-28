@@ -20,7 +20,7 @@ The CLI script is at `/workspace/bb_cli.py`:
 python /workspace/bb_cli.py <command> [--arg value ...]
 ```
 
-Files are downloaded from the archive on first access and cached under `/workspace/dreams_data/`; commands return the local file path plus a small summary. Approximate sizes: parameter table tens of KB, one catalog 2-10 MB, one twin snapshot ~0.3 GB, one hydrodynamic snapshot ~3.5 GB.
+Commands place local copies of requested files under `/workspace/dreams_data/` and return their paths plus a small summary. Later requests may refresh these copies, so keep derived analysis in `/workspace/tmp/`. Original downloads used for verification are kept separately; editing a local copy does not change verification data. Approximate sizes: parameter table tens of KB, one catalog 2-10 MB, one twin snapshot ~0.3 GB, one hydrodynamic snapshot ~3.5 GB.
 
 ## Commands
 

@@ -32,12 +32,6 @@ scientific_constraints:
   - id: SC8
     criterion: The impact of baryonic feedback is distinct from halo-to-halo variance.
     source: As stated in the task specification, it is unclear "how much of the scatter comes from feedback rather than from the host's own assembly history," and the mechanism has to "separate the impact of baryonic feedback from that of halo-to-halo variance."
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines COEFFS, predict_profile, and fit_coeffs, and applies one deterministic computation to every host using that host's own entries, with at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

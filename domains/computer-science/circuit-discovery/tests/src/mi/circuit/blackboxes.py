@@ -1,4 +1,5 @@
 import json
+import importlib.util
 from pathlib import Path
 
 import torch
@@ -6,17 +7,15 @@ from transformer_lens import HookedTransformer
 from eap.graph import Graph, AttentionNode, MLPNode, LogitNode, InputNode
 
 
+from .gpu import gpu_policy
+
 MODEL_REGISTRY = {
     "gemma2": "google/gemma-2-2b",
     "llama3": "meta-llama/Llama-3.1-8B",
 }
 
 def get_device():
-    if torch.cuda.is_available():
-        return "cuda"
-    if torch.backends.mps.is_available():
-        return "mps"
-    return "cpu"
+    return gpu_policy(torch)["device"]
 
 
 def save_tensor(data, path):
@@ -50,13 +49,15 @@ class BasicCircuitBlackBox:
     def load_model(self):
         if self.model is not None:
             return dict(self.model_info)
+        policy = gpu_policy(torch)
         hf_name = MODEL_REGISTRY.get(self.model_name, self.model_name)
         if self.model_name in ("qwen2.5", "gemma2", "llama3"):
             self.model = HookedTransformer.from_pretrained(
-                hf_name, attn_implementation="eager", torch_dtype=torch.bfloat16
+                hf_name, attn_implementation="eager", torch_dtype=torch.bfloat16,
+                device=policy["device"], n_devices=policy["n_devices"], local_files_only=True
             )
         else:
-            self.model = HookedTransformer.from_pretrained(hf_name)
+            self.model = HookedTransformer.from_pretrained(hf_name, device=policy["device"], n_devices=policy["n_devices"], local_files_only=True)
         self.model.cfg.use_split_qkv_input = True
         self.model.cfg.use_attn_result = True
         self.model.cfg.use_hook_mlp_in = True

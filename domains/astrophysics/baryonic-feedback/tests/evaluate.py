@@ -1,18 +1,47 @@
-import ast
-import importlib.util
 import json
 import os
 import sys
-import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import fire
 import h5py
 import numpy as np
 from scipy.spatial import cKDTree
-from archive import DreamsSimulator, trailing_int
+from pathlib import Path
+import re
+
+import importlib.util
+
+
+def _trusted_module(name):
+    # These two paths are fixed task-owned evaluator files, never mechanism.py
+    # or a submitted path. No sys.path/sys.modules mutation is needed by the
+    # host simulator's private evaluator import.
+    if name not in ("mechanism_contract", "mechanism_sandbox"):
+        raise ValueError("unknown trusted evaluator component")
+    location = Path(__file__).resolve().with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location("baryonic_" + name, location)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_contract = _trusted_module("mechanism_contract")
+_sandbox = _trusted_module("mechanism_sandbox")
+ContractError, validate_source = _contract.ContractError, _contract.validate_source
+Sandbox, ContractFailure = _sandbox.Sandbox, _sandbox.ContractFailure
+SandboxInfrastructureError = _sandbox.SandboxInfrastructureError
+
+
+def trailing_int(name):
+    match = re.search(r"(\d+)$", Path(name).stem)
+    return int(match.group(1)) if match else None
+
+
+def _archive_factory():
+    # Imported only by the trusted evaluator, never the submission worker.
+    from archive import DreamsSimulator
+    return DreamsSimulator
 
 HOST_DEFINITION = ("the most massive Friends-of-Friends group of the zoom-in whose dark "
                    "matter holds fewer than 2 percent low-resolution boundary particles "
@@ -61,7 +90,8 @@ def progress(label, done, total, t0, note=""):
 
 
 def read_param_table(path):
-    lines = [l.strip() for l in open(path) if l.strip()]
+    with open(path) as handle:
+        lines = [line.strip() for line in handle if line.strip()]
     if not lines[0].startswith("#"):
         raise RuntimeError(f"{path} has no header line naming its columns")
     columns = lines[0].lstrip("#").split()
@@ -112,6 +142,7 @@ MAX_COEFFS = 10
 ALLOWED_IMPORTS = ("numpy", "scipy")
 PREDICT_TIMEOUT = 7200.0
 FIT_TIMEOUT = 7200.0
+IMPORT_TIMEOUT = 7200.0
 MIN_EVAL_SIMS = 20
 MAX_HOST_MATCH_DEX = 0.15
 ACCESS_RECORD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "accessed_sims.json")
@@ -132,69 +163,132 @@ PARAM_COLUMNS = {"omega_m": "Om", "sigma_8": "s8", "a_sn1": "SN1",
                  "a_sn2": "SN2", "a_agn": "BHFF"}
 
 
-def call_with_timeout(fn, timeout, *args):
-    out, error = [], []
-
-    def run():
+def submission_errors(folder):
+    """Reject missing files, symlinks, special files and oversized artifacts."""
+    import stat
+    folder = Path(folder)
+    if folder.is_symlink() or not folder.is_dir():
+        return ["submission must be a real directory"]
+    failures, total = [], 0
+    for name in ("mechanism.md", "mechanism.py", "experiment.log"):
+        path = folder / name
         try:
-            out.append(fn(*args))
-        except BaseException as exc:
-            error.append(exc)
-
-    worker = threading.Thread(target=run, daemon=True)
-    t0 = time.time()
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        raise TimeoutError(f"{getattr(fn, '__name__', fn)} exceeded {timeout:.0f}s")
-    if error:
-        raise error[0]
-    return out[0], time.time() - t0
-
-
-def is_main_guard(node):
-    test = node.test
-    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-            and test.left.id == "__name__"
-            and any(isinstance(c, ast.Constant) and c.value == "__main__"
-                    for c in test.comparators))
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        if not is_main_guard(node):
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                failures.append(f"missing, empty or unsafe {name}")
+        except OSError:
+            failures.append(f"missing or unreadable {name}")
+    for path in folder.rglob("*"):
+        try:
+            info = path.lstat()
+        except OSError:
+            failures.append("submission changed or contains an unreadable path")
+            continue
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            failures.append("submission contains symbolic links or special files")
+        elif stat.S_ISREG(info.st_mode):
+            total += info.st_size
+            if info.st_nlink != 1:
+                failures.append("submission contains multiply linked files")
+    if total > 1024 ** 3:
+        failures.append("submission exceeds 1 GiB")
+    return sorted(set(failures))
 
 
-def load_mechanism(mechanism_path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", mechanism_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in ("COEFFS", "predict_baryons", "fit_coeffs"):
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "COEFFS") and len(list(module.COEFFS)) > MAX_COEFFS:
-        problems.append(f"COEFFS has {len(list(module.COEFFS))} entries, "
-                        f"limit {MAX_COEFFS}")
-    with open(mechanism_path) as f:
-        scan = ImportScan()
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy that the model can reach: {bad}")
-    return module, blocking, problems
+def json_value(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {key: json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_value(item) for item in value]
+    return value
+
+
+class Mechanism:
+    """Trusted, data-only proxy. A submission never enters scorer memory."""
+    def __init__(self, path, metadata, sandbox):
+        self.path, self.sandbox = Path(path), sandbox
+        self.COEFFS = metadata["coeffs"]
+        self.probe_log = []
+
+    def invoke(self, operation, props, coeffs, truth=None, timeout=None):
+        budget = FIT_TIMEOUT if operation == "fit" else PREDICT_TIMEOUT
+        if timeout is not None:
+            budget = bounded_timeout(timeout, budget)
+        if set(props) != _contract.PROPERTY_NAMES:
+            raise ValueError("trusted props must contain exactly the seven model inputs")
+        request = {"operation": operation, "props": json_value(props), "coeffs": json_value(coeffs)}
+        if operation == "fit":
+            if truth is None:
+                raise ValueError("trusted fit is missing its training targets")
+            request["log_masses"] = json_value(truth)
+        elif truth is not None:
+            raise ValueError("prediction must not receive target masses")
+        return self.sandbox.invoke(self.path, request, budget)
+
+
+def load_mechanism(path, sandbox):
+    try:
+        source = _sandbox._read_regular(Path(path), _contract.MAX_SOURCE_BYTES).decode("utf-8")
+        metadata = validate_source(source)
+    except (OSError, ValueError, UnicodeError) as error:
+        raise ContractFailure(f"invalid mechanism.py: {error}") from error
+    observed = sandbox.invoke(Path(path), {"operation": "validate"}, IMPORT_TIMEOUT)
+    if observed != metadata:
+        raise ContractFailure("import changed its literal coefficient declaration")
+    return Mechanism(path, metadata, sandbox)
+
+
+def fitted_coeffs(mech, props, truth, initial):
+    started = time.monotonic()
+    values = mech.invoke("fit", props, initial, truth)
+    if (not isinstance(values, (list, tuple)) or len(values) != len(initial)
+            or len(values) > MAX_COEFFS or any(type(c) not in (int, float) for c in values)
+            or not np.all(np.isfinite(values))):
+        raise ContractFailure("fit_coeffs must return the same number of finite coefficients")
+    repeated = mech.invoke("fit", props, initial, truth)
+    if not np.array_equal(values, repeated):
+        raise ContractFailure("fit_coeffs changes across fresh identical calls")
+    return [float(value) for value in values], time.monotonic() - started
+
+
+def predict(mech, props, coeffs):
+    started = time.monotonic()
+    values = np.asarray(mech.invoke("predict", props, coeffs), dtype=np.float64)
+    expected = (len(props["m200_nbody"]), 2)
+    if values.shape != expected or not np.all(np.isfinite(values)):
+        raise ContractFailure(f"predict_baryons must return finite {expected} masses")
+    return values, time.monotonic() - started
+
+
+def checked_prediction(mech, props, coeffs):
+    """Fresh replay/reversal and first/middle/last singleton checks; not a proof."""
+    result, seconds = predict(mech, props, coeffs)
+    repeated = predict(mech, props, coeffs)[0]
+    if not np.array_equal(result, repeated):
+        raise ContractFailure("predict_baryons changes across fresh identical calls")
+    n = len(result)
+    reverse = predict(mech, take(props, np.arange(n)[::-1]), coeffs)[0]
+    if not np.allclose(result, reverse[::-1], rtol=1e-10, atol=1e-12):
+        raise ContractFailure("predict_baryons depends on host order")
+    probes = sorted({0, n // 2, n - 1})
+    for row in probes:
+        alone = predict(mech, take(props, [row]), coeffs)[0]
+        if not np.allclose(result[row:row+1], alone, rtol=1e-10, atol=1e-12):
+            raise ContractFailure("predict_baryons depends on other hosts or batch size")
+    mech.probe_log.append({"n_hosts": n, "singletons": probes, "fresh_replay": True,
+                           "full_reversal": True, "coverage": "sampled", "passed": True})
+    return result, seconds
+
+
+def bounded_timeout(value, maximum):
+    result = maximum if value is None else float(value)
+    if not np.isfinite(result) or result <= 0:
+        raise ValueError("evaluation timeout must be positive and finite")
+    return max(7200.0, result)
 
 
 def measure_box(bb, name):
@@ -375,14 +469,8 @@ def cv_constants_predict(mech, props, truths, score_sel, folds, seed):
     for f in range(folds):
         fit_idx = idx[(fold != f) & both[idx]]
         y_fit = np.column_stack([truths[t][0][fit_idx] for t in TARGETS])
-        coeffs, spent = call_with_timeout(mech.fit_coeffs, FIT_TIMEOUT, take(props, fit_idx),
-                                          y_fit, list(mech.COEFFS))
-        coeffs = [float(c) for c in coeffs]
-        if len(coeffs) > MAX_COEFFS:
-            print(f"[eval] contract violation, recorded and scored anyway: fit_coeffs returned "
-                  f"{len(coeffs)} constants, limit {MAX_COEFFS}", flush=True)
-        out, _ = call_with_timeout(mech.predict_baryons, PREDICT_TIMEOUT,
-                                   take(props, idx[fold == f]), coeffs)
+        coeffs, spent = fitted_coeffs(mech, take(props, fit_idx), y_fit, list(mech.COEFFS))
+        out, _ = checked_prediction(mech, take(props, idx[fold == f]), coeffs)
         out = np.asarray(out, dtype=np.float64)
         if out.shape != (int(np.count_nonzero(fold == f)), 2):
             raise RuntimeError(f"predict_baryons returned {out.shape} on fold {f}")
@@ -407,14 +495,7 @@ def score_pass(mech, coeffs, props, truths, fit_sel, score_sel, label, folds, se
             raise RuntimeError("no system in the fitting set has both masses defined")
         fit_props = take(props, fit_sel)
         y_fit = np.column_stack([truths[t][0][fit_sel] for t in TARGETS])
-        coeffs, seconds = call_with_timeout(mech.fit_coeffs, FIT_TIMEOUT, fit_props,
-                                            y_fit, list(mech.COEFFS))
-        coeffs = [float(c) for c in coeffs]
-        if len(coeffs) > MAX_COEFFS:
-            entry["contract_violation"] = (f"fit_coeffs returned {len(coeffs)} constants, "
-                                           f"limit {MAX_COEFFS}")
-            print(f"[eval] contract violation, recorded and scored anyway: "
-                  f"{entry['contract_violation']}", flush=True)
+        coeffs, seconds = fitted_coeffs(mech, fit_props, y_fit, list(mech.COEFFS))
         entry["fit_seconds"] = round(seconds, 3)
     score_props = take(props, score_sel)
     if cv_constants:
@@ -425,8 +506,7 @@ def score_pass(mech, coeffs, props, truths, fit_sel, score_sel, label, folds, se
                               "the scored set and used on the remaining fold")
     else:
         entry["coeffs"] = [round(float(c), 8) for c in coeffs]
-        pred, seconds = call_with_timeout(mech.predict_baryons, PREDICT_TIMEOUT,
-                                          score_props, coeffs)
+        pred, seconds = checked_prediction(mech, score_props, coeffs)
         entry["predict_seconds"] = round(seconds, 3)
     pred = np.asarray(pred, dtype=np.float64)
     if pred.ndim != 2 or pred.shape != (int(np.count_nonzero(score_sel)), 2):
@@ -481,12 +561,15 @@ def pass_scores(entry):
 
 
 def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=5,
-         accessed_file=ACCESS_RECORD, cross_validate_constants=False, predict_timeout=None, fit_timeout=None):
+         accessed_file=ACCESS_RECORD, cross_validate_constants=False, predict_timeout=None, fit_timeout=None,
+         image=None, archive_factory=None):
     global PREDICT_TIMEOUT, FIT_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
+    PREDICT_TIMEOUT = bounded_timeout(predict_timeout, 7200.0)
+    FIT_TIMEOUT = bounded_timeout(fit_timeout, 7200.0)
+    if image is None:
+        raise SandboxInfrastructureError("baryonic evaluation requires an explicit isolated worker image")
+    if type(folds) is not int or folds < 2:
+        raise ValueError("folds must be an integer of at least 2")
     print(f"[eval] budgets: predict {PREDICT_TIMEOUT:.0f}s, fit {FIT_TIMEOUT:.0f}s", flush=True)
     started = time.time()
     timing = {}
@@ -536,27 +619,25 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
                          for pid, pass_name, target in PA_MEASURES},
             "seed": seed,
         },
-        "pa_scores": {},
+        "pa_scores": {}, "failures": submission_errors(Path(mechanism_path).parent),
+        "submission_valid": False, "evaluation_complete": True,
+        "evaluation_stage": "predictive_evaluation",
+        "execution_boundary": "fresh_apptainer_no_network_data_only_json",
+        "execution_deadlines_seconds": {"import": IMPORT_TIMEOUT, "predict": PREDICT_TIMEOUT,
+                                         "fit": FIT_TIMEOUT},
+        "invariance_coverage": "fresh replay, full reversal, first/middle/last singletons; not a formal proof",
     }
 
     mech = None
-    if not os.path.exists(mechanism_path):
-        report["error"] = "mechanism.py not found"
-    else:
+    if not report["failures"]:
         try:
-            mech, blocking, problems = load_mechanism(mechanism_path)
-        except Exception:
-            mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-        report["interface_problems"] = problems
-        report["blocking_problems"] = blocking
-        for problem in problems:
-            print(f"[eval] contract violation, reported and not scored here: {problem}",
-                  flush=True)
-        if mech is None or blocking:
-            mech = None
-            report["error"] = "mechanism.py cannot be evaluated: " + "; ".join(blocking)
-    if report.get("error"):
-        print(f"[eval] ERROR: {report['error']}", flush=True)
+            mech = load_mechanism(mechanism_path, Sandbox(Path(image)))
+        except SandboxInfrastructureError:
+            raise
+        except (ContractError, ContractFailure) as error:
+            report["failures"].append(str(error))
+    if report["failures"]:
+        report["error"] = "; ".join(report["failures"])
 
     if mech is not None:
         if str(accessed_file).strip().lower() in ("none", "ignore"):
@@ -564,9 +645,6 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
             report["exclusion_waived"] = True
             print("[eval] WARNING: access-based exclusion waived; the metrics are not "
                   "blind for this run", flush=True)
-        elif accessed_file == ACCESS_RECORD and not os.path.isfile(accessed_file):
-            accessed = set()
-            print("[eval] no access record: the run read no simulation, so none is excluded")
         else:
             if not os.path.isfile(accessed_file):
                 raise RuntimeError(
@@ -576,7 +654,7 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
                 accessed = set(json.load(f).get("boxes", []))
             print(f"[eval] excluding {len(accessed)} simulations the run accessed")
 
-        bb = DreamsSimulator(data_dir=data_dir)
+        bb = (archive_factory or _archive_factory())(data_dir=data_dir)
         rng = np.random.default_rng(seed)
         info = bb.list_simulations()
         columns, rows = read_param_table(bb.params_file())
@@ -607,7 +685,7 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
                 try:
                     data[name] = future.result()
                 except Exception as exc:
-                    print(f"  [skip] {name}: {exc}", flush=True)
+                    print(f"  [error] {name}: {exc}", flush=True)
                     skipped.append(name)
                 if done % 25 == 0 or done == len(futures):
                     progress("measure", done, len(futures), t_measure,
@@ -615,9 +693,13 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
         timing["measure_seconds"] = round(time.time() - t_measure, 1)
         report["n_measure_skipped"] = len(skipped)
 
+        if skipped:
+            failed_names = ", ".join(sorted(skipped, key=trailing_int))
+            raise RuntimeError(
+                f"{len(skipped)} of {len(eligible)} required held-out simulations failed "
+                f"({failed_names}); predictive evaluation is incomplete")
         if len(data) < MIN_EVAL_SIMS:
-            report["error"] = f"only {len(data)} usable held-out simulations"
-            print(f"[eval] ERROR: {report['error']}", flush=True)
+            raise RuntimeError(f"only {len(data)} usable held-out simulations; predictive evaluation is incomplete")
         else:
             boxes = sorted(data, key=trailing_int)
             props = build_props(rows, boxes, data)
@@ -647,7 +729,10 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
                                        folds, seed,
                                        cv_constants=bool(cross_validate_constants)
                                        and fit_sel is None)
-                except Exception as exc:
+                except SandboxInfrastructureError:
+                    raise
+                except (ContractError, ContractFailure) as exc:
+                    report["failures"].append(str(exc))
                     print(f"  [error] {label}: {exc}", flush=True)
                     entry = {"label": label, "error": str(exc),
                              "agent": {t: {"rmse": None} for t in TARGETS},
@@ -669,6 +754,11 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
             for pid, pass_name, target in PA_MEASURES:
                 report["pa_scores"][pid] = scored.get(pass_name, {}).get(target, 0.0)
 
+    report["submission_valid"] = mech is not None and not report["failures"]
+    if mech is not None:
+        report["invariance_probes"] = mech.probe_log
+    if not report["submission_valid"]:
+        report["pa_scores"] = dict.fromkeys(PA_IDS, 0.0)
     for pid in PA_IDS:
         report["pa_scores"].setdefault(pid, 0.0)
     report["predictive_accuracy"] = round(
@@ -694,4 +784,5 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, workers=8, folds=
 
 
 if __name__ == "__main__":
+    import fire
     fire.Fire(main)

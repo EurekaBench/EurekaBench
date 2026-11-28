@@ -1,0 +1,116 @@
+schema_version = "1.4"
+artifacts = ["/workspace/mechanisms"]
+
+[metadata]
+strict_network = true
+max_agent_iterations = 1000
+deliverables = ["mechanisms/mechanism.md", "mechanisms/mechanism.py", "mechanisms/experiment.log"]
+mechanisms_max_mb = 1024
+task_vocabulary = ["hydrology", "HBV", "catchments"]
+blocked_hosts = [
+    "ucar.edu", "drive.google.com", "docs.google.com",
+    "github.com",
+    "www.github.com",
+    "raw.githubusercontent.com",
+    "codeload.github.com",
+    "objects.githubusercontent.com",
+    "github.io",
+    "pypi.org",
+    "pypi.python.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "conda.anaconda.org",
+    "anaconda.org",
+    "cran.r-project.org",
+    "zenodo.org",
+    "www.zenodo.org",
+    "arxiv.org",
+    "www.arxiv.org",
+    "export.arxiv.org",
+    "biorxiv.org",
+    "www.biorxiv.org",
+    "eartharxiv.org",
+    "essoar.org",
+    "hydrol-earth-syst-sci.net",
+    "www.hydrol-earth-syst-sci.net",
+    "hess.copernicus.org",
+    "copernicus.org",
+    "www.copernicus.org",
+    "agupubs.onlinelibrary.wiley.com",
+    "onlinelibrary.wiley.com",
+    "wiley.com",
+    "sciencedirect.com",
+    "www.sciencedirect.com",
+    "elsevier.com",
+    "link.springer.com",
+    "springer.com",
+    "nature.com",
+    "www.nature.com",
+    "ncbi.nlm.nih.gov",
+    "www.ncbi.nlm.nih.gov",
+    "europepmc.org",
+    "semanticscholar.org",
+    "api.semanticscholar.org",
+    "openalex.org",
+    "api.openalex.org",
+    "crossref.org",
+    "api.crossref.org",
+    "doi.org",
+    "dx.doi.org",
+    "scholar.google.com",
+    "scholar.archive.org",
+    "researchgate.net",
+    "www.researchgate.net",
+    "sci-hub.st",
+    "sci-hub.ru",
+    "ral.ucar.edu",
+    "gdex.ucar.edu",
+    "camels.ucar.edu",
+    "archive.org",
+    "web.archive.org",
+    "archive.ph",
+    "archive.is",
+    "archive.today",
+    "ar5iv.labs.arxiv.org",
+    "ar5iv.org",
+    "arxiv-vanity.com",
+    "arxiv-sanity.com",
+    "papers.cool",
+    "alphaxiv.org",
+    "r.jina.ai",
+    "jina.ai",
+    "borowiecki.dev",
+    "eurekabench.com",
+    "eurekabench.github.io",
+]
+
+[[metadata.source_literature]]
+titles = ["Beware of complexity bias: A hindrance to conceptual model generalization and interpretability", "EurekaBench: Measuring Agentic Ability to Discover New Scientific Insights"]
+phrases = ["complexitybias", "complexity bias a hindrance", "Hy2DL", "KIT-HYD"]
+authors = ["Janssen", "Yang"]
+years = [2026]
+ids = ["2611.26995", "2610.00492", "10.48550/arXiv.2611.26995", "KIT-HYD/Hy2DL"]
+
+[metadata.simulator]
+name = "hydrology"
+args = {expose_withheld = false}
+verifier_args = {expose_withheld = true}
+
+[metadata.judge]
+evaluation = "host"
+required = "mechanism.py"
+code_file = "mechanism.py"
+code_in_insights = true
+list_all_criteria = false
+timeout_sec = 7200
+
+[agent]
+timeout_sec = 14400
+
+[verifier]
+timeout_sec = 172800
+environment_mode = "separate"
+
+[environment]
+docker_image = "hydrology.sif"
+workdir = "/workspace"

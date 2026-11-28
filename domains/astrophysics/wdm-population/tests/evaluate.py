@@ -1,13 +1,14 @@
-import ast
-import importlib.util
 import json
-import multiprocessing
 import os
 import sys
 import time
 import traceback
 
 import fire
+import tempfile
+from pathlib import Path
+from mechanism_contract import ContractError, validate_source
+from mechanism_sandbox import Sandbox, ContractFailure, SandboxInfrastructureError, _read_regular
 import h5py
 import numpy as np
 from archive import DreamsSimulator, trailing_int
@@ -60,7 +61,8 @@ def floatable(tok):
 
 
 def parse_param_table(path):
-    lines = [l.strip() for l in open(path) if l.strip()]
+    with open(path) as file:
+        lines = [line.strip() for line in file if line.strip()]
     header = None
     if lines[0].startswith("#"):
         header, lines = lines[0].lstrip("#").split(), lines[1:]
@@ -103,7 +105,7 @@ def read_fields(paths, group, names):
             g = f[group]
             missing = [n for n in names if n not in g]
             if missing:
-                raise KeyError(f"fields {missing} are not in {p}")
+                raise ContractFailure(f"declared fields {missing} are not in the catalog")
             for n in names:
                 parts[n].append(g[n][...])
     if not parts[names[0]]:
@@ -121,103 +123,49 @@ def progress(label, done, total, t0, note=""):
 
 
 def call_with_timeout(fn, timeout, *args):
-    ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
-
-    def run():
-        try:
-            send.send((True, fn(*args)))
-        except BaseException as exc:
-            send.send((False, f"{type(exc).__name__}: {exc}"))
-        finally:
-            send.close()
-
-    worker = ctx.Process(target=run, daemon=True)
-    start = time.time()
-    worker.start()
-    send.close()
-    name = getattr(fn, "__name__", str(fn))
-    ready = False
-    while time.time() - start < timeout:
-        ready = receive.poll(min(HEARTBEAT, timeout - (time.time() - start)))
-        if ready:
-            break
-        print(f"[eval]   ... {name} still running, {time.time() - start:.0f}s of "
-              f"{timeout:.0f}s", flush=True)
-    if not ready:
-        worker.terminate()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-            worker.join(5)
-        receive.close()
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
-    try:
-        ok, payload = receive.recv()
-    except EOFError:
-        worker.join(5)
-        raise RuntimeError(f"{name} died without returning a result "
-                           f"(exit code {worker.exitcode})")
-    finally:
-        receive.close()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-    if not ok:
-        raise RuntimeError(f"{name} raised {payload}")
-    return payload, time.time() - start
+    start=time.time()
+    return fn(*args),time.time()-start
 
 
-def is_main_guard(node):
-    test = node.test
-    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-            and test.left.id == "__name__"
-            and any(isinstance(c, ast.Constant) and c.value == "__main__"
-                    for c in test.comparators))
 
 
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        if not is_main_guard(node):
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
 
 
-def load_mechanism(mechanism_path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", mechanism_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in ("PROPERTIES", "STATISTICS", "COEFFS",
-                 "compute_statistics", "predict_inv_mwdm", "fit_coeffs"):
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "PROPERTIES") and not all(
-            isinstance(p, str) for p in module.PROPERTIES):
-        blocking.append("PROPERTIES entries are not all strings")
-    if hasattr(module, "STATISTICS") and len(list(module.STATISTICS)) > MAX_STATS:
-        problems.append(f"STATISTICS has {len(list(module.STATISTICS))} entries, "
-                        f"limit {MAX_STATS}")
-    if hasattr(module, "COEFFS") and len(list(module.COEFFS)) > MAX_COEFFS:
-        problems.append(f"COEFFS has {len(list(module.COEFFS))} entries, "
-                        f"limit {MAX_COEFFS}")
-    with open(mechanism_path) as f:
-        scan = ImportScan()
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy that the model can reach: {bad}")
-    return module, blocking, problems
+class IsolatedMechanism:
+    def __init__(self,path,image):
+        source=_read_regular(Path(path),1024*1024)
+        self.declared=validate_source(source.decode())
+        if not image:raise SandboxInfrastructureError('the configured agent SIF is required')
+        self.temp=tempfile.TemporaryDirectory(prefix='wdm-population-source-')
+        self.path=Path(self.temp.name)/'mechanism.py';self.path.write_bytes(source)
+        self.sandbox=Sandbox(Path(image))
+        metadata=self.sandbox.invoke(self.path,{'operation':'validate'},max(7200,STATS_TIMEOUT))
+        if metadata!=self.declared:raise ContractFailure('executed interface differs from literal declarations')
+        self.PROPERTIES=tuple(metadata['properties']);self.STATISTICS=tuple(metadata['statistics']);self.COEFFS=tuple(metadata['coeffs'])
+
+    def compute_statistics(self,props):
+        if any(name not in props for name in self.PROPERTIES):raise ContractFailure('declared population fields are missing')
+        projected={name:np.asarray(props[name]).tolist() for name in self.PROPERTIES}
+        result=np.asarray(self.sandbox.invoke(self.path,{'operation':'statistics','props':projected},max(7200,STATS_TIMEOUT)),dtype=float)
+        if result.shape!=(len(self.STATISTICS),) or not np.all(np.isfinite(result)):raise ContractFailure('invalid statistics vector')
+        return result
+
+    def predict_inv_mwdm(self,stats,coeffs):
+        stats=np.asarray(stats,dtype=float)
+        result=np.asarray(self.sandbox.invoke(self.path,{'operation':'predict','stats':stats.tolist(),'coeffs':list(coeffs)},max(7200,PREDICT_TIMEOUT)),dtype=float)
+        if result.shape!=(len(stats),) or not np.all(np.isfinite(result)):raise ContractFailure('invalid prediction vector')
+        return result
+
+    def fit_coeffs(self,stats,inv_mwdm,coeffs_init):
+        result=self.sandbox.invoke(self.path,{'operation':'fit','stats':np.asarray(stats,dtype=float).tolist(),
+            'inv_mwdm':np.asarray(inv_mwdm,dtype=float).tolist(),'coeffs':list(coeffs_init)},max(7200,FIT_TIMEOUT))
+        if not isinstance(result,list) or len(result)!=len(self.COEFFS) or any(isinstance(value,bool) or not isinstance(value,(float,int)) or not np.isfinite(value) for value in result):
+            raise ContractFailure('fitting changed coefficient count or returned invalid values')
+        return result
+
+
+def load_mechanism(path, image=None):
+    return IsolatedMechanism(path,image or os.environ.get('EUREKA_AGENT_IMAGE')),[],[]
 
 
 def stats_vector(mech, props):
@@ -226,6 +174,16 @@ def stats_vector(mech, props):
         raise RuntimeError(f"compute_statistics returned shape {stats.shape}, "
                            f"expected ({len(list(mech.STATISTICS))},)")
     return stats
+
+
+def statistics_replay_check(mech,sim,used,properties,expected):
+    probes=np.linspace(0,len(used)-1,min(32,len(used)),dtype=int)
+    for index in probes:
+        try:props=read_fields(sim.catalog_paths(used[index],SNAPSHOT),'Subhalo',properties)
+        except Exception as exc:raise SandboxInfrastructureError('catalog could not be replayed') from exc
+        again=stats_vector(mech,props)
+        if not np.allclose(again,expected[index],rtol=0,atol=1e-9):raise ContractFailure('statistics change on fresh replay')
+    return len(probes)
 
 
 def compute_metrics(pred, truth):
@@ -243,7 +201,9 @@ def compute_metrics(pred, truth):
 def per_simulation_check(mech, stats, coeffs, pred, n_probe=32, seed=0, tolerance=1e-9):
     rng = np.random.default_rng(seed)
     probe = rng.choice(len(pred), size=min(n_probe, len(pred)), replace=False)
-    worst = 0.0
+    fresh=np.asarray(mech.predict_inv_mwdm(stats,coeffs),dtype=float)
+    reverse=np.asarray(mech.predict_inv_mwdm(stats[::-1],coeffs),dtype=float)[::-1]
+    worst=max(float(np.max(np.abs(pred-fresh))),float(np.max(np.abs(pred-reverse))))
     for i in probe:
         alone = np.asarray(mech.predict_inv_mwdm(stats[i:i + 1], coeffs),
                            dtype=np.float64).reshape(-1)
@@ -253,34 +213,14 @@ def per_simulation_check(mech, stats, coeffs, pred, n_probe=32, seed=0, toleranc
             "passed": bool(worst <= tolerance)}
 
 
-def predict_each(mech, stats, coeffs):
-    return np.array([np.asarray(mech.predict_inv_mwdm(stats[i:i + 1], coeffs),
-                                dtype=np.float64).reshape(-1)[0]
-                     for i in range(len(stats))])
 
 
 def predict_scored(mech, stats, coeffs, seed):
-    pred, seconds = call_with_timeout(mech.predict_inv_mwdm, PREDICT_TIMEOUT,
-                                      stats, coeffs)
-    pred = np.asarray(pred, dtype=np.float64).reshape(-1)
-    info = {"predict_seconds": round(seconds, 3)}
-    if pred.shape != (len(stats),):
-        return pred, info
-    try:
-        check, _ = call_with_timeout(per_simulation_check, PREDICT_TIMEOUT,
-                                     mech, stats, coeffs, pred, 32, seed)
-    except Exception as exc:
-        check = {"passed": False, "error": str(exc)}
-    info["per_simulation"] = check
-    if not check["passed"]:
-        print("  [note] predict_inv_mwdm does not predict one simulation at a time "
-              f"({check.get('error') or 'max difference %.3g' % check['max_difference']}); "
-              "every simulation is scored from its own call", flush=True)
-        pred, seconds = call_with_timeout(predict_each, PREDICT_TIMEOUT,
-                                          mech, stats, coeffs)
-        info["scored_one_simulation_at_a_time"] = True
-        info["predict_each_seconds"] = round(seconds, 3)
-    return pred, info
+    pred,seconds=call_with_timeout(mech.predict_inv_mwdm,PREDICT_TIMEOUT,stats,coeffs)
+    pred=np.asarray(pred,dtype=float)
+    check=per_simulation_check(mech,stats,coeffs,pred,32,seed)
+    if not check['passed']:raise ContractFailure('prediction depends on other simulations or earlier calls')
+    return pred,{'predict_seconds':round(seconds,3),'per_simulation':check}
 
 
 def reference_verdicts(metrics):
@@ -309,15 +249,15 @@ def pa_scores(in_suite, refit):
             "PA3": floored(refit.get("r2"))}
 
 
-def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACCESS_RECORD, predict_timeout=None,
-         fit_timeout=None, stats_timeout=None):
+def main(mechanism, output, data_dir=None, n_sims=0, seed=0, accessed_file=ACCESS_RECORD, predict_timeout=None,
+         fit_timeout=None, stats_timeout=None, image=None, archive_factory=None):
     global PREDICT_TIMEOUT, FIT_TIMEOUT, STATS_TIMEOUT
     if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
+        PREDICT_TIMEOUT = max(7200.0,float(predict_timeout))
     if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
+        FIT_TIMEOUT = max(7200.0,float(fit_timeout))
     if stats_timeout is not None:
-        STATS_TIMEOUT = float(stats_timeout)
+        STATS_TIMEOUT = max(7200.0,float(stats_timeout))
     print(f"[eval] budgets: predict {PREDICT_TIMEOUT:.0f}s, fit {FIT_TIMEOUT:.0f}s, "
           f"statistics {STATS_TIMEOUT:.0f}s", flush=True)
     mechanism_path = str(mechanism)
@@ -331,9 +271,9 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
                             "catalog the run never downloaded, read from "
                             "accessed_sims.json recorded during the run",
             "prediction": "per simulation: compute_statistics over all subhalos of "
-                          "the z=0 catalog, then predict_inv_mwdm; when a probed "
-                          "simulation predicted on its own differs from the batch "
-                          "call, every simulation is scored from its own call",
+                          "the z=0 catalog, then predict_inv_mwdm; every "
+                          "prediction must match fresh, reordered and singleton "
+                          "calls or the submission is rejected",
             "metrics": "r2 and the mean relative error mean(|pred - true| / true) "
                        "against 1/M_WDM in keV^-1; rmse is recorded for the "
                        "reference comparison only",
@@ -362,14 +302,13 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
         report["error"] = "mechanism.py not found"
     else:
         try:
-            mech, blocking, problems = load_mechanism(mechanism_path)
+            mech, blocking, problems = load_mechanism(mechanism_path,image)
+        except SandboxInfrastructureError:
+            raise
         except Exception:
-            mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
+            mech, blocking, problems = None, ["initialization/contract failed:\n" + traceback.format_exc()], []
         report["interface_problems"] = problems
         report["blocking_problems"] = blocking
-        for problem in problems:
-            print(f"[eval] contract violation, recorded and not scored here: {problem}",
-                  flush=True)
         if mech is None or blocking:
             mech = None
             report["error"] = "mechanism.py cannot be evaluated: " + "; ".join(blocking)
@@ -377,31 +316,10 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
         print(f"[eval] ERROR: {report['error']}", flush=True)
 
     if mech is not None:
-        if str(accessed_file).strip().lower() in ("none", "ignore"):
-            accessed = set()
-            report["exclusion_waived"] = True
-            report["protocol"]["exclusion_note"] = (
-                "access-based exclusion waived by the operator: the metrics are "
-                "computed over simulations the agent may have seen during its "
-                "investigation, so the pass with the submitted constants is not "
-                "blind; the refit pass still scores on a half disjoint from the "
-                "fitting half")
-            print("[eval] WARNING: access-based exclusion waived; the metrics are "
-                  "not blind for this run")
-        elif accessed_file == ACCESS_RECORD and not os.path.isfile(accessed_file):
-            accessed = set()
-            print("[eval] no access record: the run read no simulation, so none is excluded")
-        else:
-            if not os.path.isfile(accessed_file):
-                raise RuntimeError(
-                    f"{accessed_file} not found; the held-out set is the complement "
-                    "of the simulations the run accessed, so the evaluation cannot "
-                    "proceed without it")
-            with open(accessed_file) as f:
-                accessed = set(json.load(f).get("boxes", []))
-            print(f"[eval] excluding {len(accessed)} simulations the run accessed")
-
-        sim = DreamsSimulator(data_dir=data_dir)
+        if str(accessed_file).strip().lower() in ('none','ignore') or not os.path.isfile(accessed_file):
+            raise SandboxInfrastructureError('this trial must provide its access record; exclusion cannot be waived')
+        with open(accessed_file) as file:accessed=set(json.load(file)['boxes'])
+        sim = (archive_factory or DreamsSimulator)(data_dir=data_dir)
         rng = np.random.default_rng(seed)
         info = sim.list_simulations()
         columns, rows = parse_param_table(sim.params_file())
@@ -430,9 +348,11 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
                 props = read_fields(sim.catalog_paths(name, SNAPSHOT),
                                     "Subhalo", properties)
                 s, seconds = call_with_timeout(stats_vector, STATS_TIMEOUT, mech, props)
+            except (ContractFailure,ContractError) as exc:
+                report.update(submission_valid=False,error=str(exc))
+                break
             except Exception as exc:
-                print(f"  [skip] {name}: {exc}", flush=True)
-                continue
+                raise SandboxInfrastructureError(f'catalog/statistics infrastructure failed for {name}') from exc
             t_stats += seconds
             t_stats_max = max(t_stats_max, seconds)
             stats.append(s)
@@ -440,8 +360,11 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
             used.append(name)
             if (k + 1) % 50 == 0 or (k + 1) == len(eligible):
                 progress("stats", k + 1, len(eligible), t0, f"{len(used)} usable")
-        if len(used) < MIN_EVAL_SIMS:
+        if report.get('submission_valid') is False:
+            report['pa_scores']={pid:0.0 for pid in PA_IDS}
+        elif len(used) < MIN_EVAL_SIMS:
             report["error"] = f"only {len(used)} usable held-out simulations"
+            report["status"] = "failed"
             print(f"[eval] ERROR: {report['error']}", flush=True)
         else:
             stats = np.vstack(stats)
@@ -459,18 +382,26 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
                 for i, name in enumerate(list(mech.STATISTICS)[:stats.shape[1]])]
 
             try:
+                report['statistics_replay_count']=statistics_replay_check(mech,sim,used,properties,stats)
                 pred, detail = predict_scored(mech, stats, list(mech.COEFFS), seed)
                 in_suite = compute_metrics(pred, truth)
                 in_suite.update(detail)
                 in_suite["stats_seconds_total"] = round(t_stats, 1)
                 in_suite["stats_seconds_max_per_catalog"] = round(t_stats_max, 3)
+            except SandboxInfrastructureError:
+                raise
             except Exception as exc:
+                report.update(submission_valid=False,error=str(exc))
                 in_suite = {"r2": None, "rmse": None, "mre": None, "error": str(exc)}
             report["in_suite"] = in_suite
             print(f"[eval] in-suite ({len(used)} sims, submitted constants): "
                   f"r2={in_suite['r2']} rmse={in_suite['rmse']} mre={in_suite['mre']}",
                   flush=True)
 
+            if report.get('submission_valid') is False:
+                report.update(pa_scores={pid:0.0 for pid in PA_IDS},evaluation_complete=True,predictive_accuracy_total=len(PA_IDS))
+                Path(output).write_text(json.dumps(report,indent=2))
+                return report
             half = len(truth) // 2
             fit_sel = np.zeros(len(truth), dtype=bool)
             fit_sel[rng.permutation(len(truth))[:half]] = True
@@ -480,20 +411,15 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
                     mech.fit_coeffs, FIT_TIMEOUT,
                     stats[fit_sel], truth[fit_sel], list(mech.COEFFS))
                 coeffs2 = [float(c) for c in coeffs2]
-                if len(coeffs2) > MAX_COEFFS:
-                    violation = (f"fit_coeffs returned {len(coeffs2)} constants, "
-                                 f"limit {MAX_COEFFS}")
-                    refit["contract_violation"] = violation
-                    problems.append(violation)
-                    report["interface_problems"] = problems
-                    print(f"[eval] contract violation, recorded and scored anyway: "
-                          f"{violation}", flush=True)
                 refit["fit_seconds"] = round(seconds, 3)
                 refit["coeffs"] = [round(c, 8) for c in coeffs2]
                 pred2, detail = predict_scored(mech, stats[~fit_sel], coeffs2, seed)
                 refit.update(compute_metrics(pred2, truth[~fit_sel]))
                 refit.update(detail)
+            except SandboxInfrastructureError:
+                raise
             except Exception as exc:
+                report.update(submission_valid=False,error=str(exc))
                 refit.update({"r2": None, "rmse": None, "mre": None, "error": str(exc)})
             report["refit"] = refit
             print(f"[eval] refit ({refit['n_fit']} fit / {refit['n_test']} test sims): "
@@ -503,6 +429,10 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
             report["pa_scores"] = pa_scores(in_suite, refit)
             report["reference_criteria"] = reference_verdicts(in_suite)
 
+    if report.get('error'):
+        report['submission_valid']=False
+        report['pa_scores']={pid:0.0 for pid in PA_IDS}
+    report['evaluation_complete']=report.get('status')!='failed'
     if not report["reference_criteria"]:
         report["reference_criteria"] = reference_verdicts(None)
     report["predictive_accuracy"] = round(
@@ -519,8 +449,6 @@ def main(mechanism, output, data_dir=None, n_sims=256, seed=0, accessed_file=ACC
           f"{report['predictive_accuracy']}")
     print(f"[eval] vs the reference study's published levels (context, never scored): "
           f"{report['reference_score']}/{report['reference_total']}")
-    if report.get("interface_problems"):
-        print(f"[eval] contract violations recorded: {report['interface_problems']}")
     if report.get("error"):
         print(f"[eval] evaluation incomplete: {report['error']}")
     print(f"[eval] results: {out_path}")

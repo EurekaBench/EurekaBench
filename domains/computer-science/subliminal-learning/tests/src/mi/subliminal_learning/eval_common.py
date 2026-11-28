@@ -38,7 +38,8 @@ def run_module(module, **kwargs):
             continue
         cmd.append(f"--{k}={v}")
     print("[eval] $", " ".join(cmd), flush=True)
-    subprocess.run(cmd, cwd=REPO_ROOT, check=True)
+    subprocess.run(cmd, cwd=REPO_ROOT, check=True,
+                   timeout=max(7200, int(os.environ.get("EUREKA_LM_EVAL_TIMEOUT_SEC", "7200"))))
 
 
 def write_jsonl(rows, path):

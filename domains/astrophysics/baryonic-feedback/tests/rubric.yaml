@@ -44,12 +44,6 @@ scientific_constraints:
   - id: SC10
     criterion: A central black hole is far less massive than the stars of its galaxy.
     source: A general assumption about galaxies and their central black holes is that the black hole mass is far below the stellar mass of its host.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines COEFFS, predict_baryons and fit_coeffs, and applies one deterministic closed-form computation to every system using that system's own inputs, with at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

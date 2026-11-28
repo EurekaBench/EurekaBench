@@ -38,12 +38,6 @@ scientific_constraints:
   - id: SC9
     criterion: The effect of the particle mass is distinct from the effect of feedback.
     source: As stated in the task specification, "the particle mass varies together with cosmology and feedback" and "the model has to hold while cosmology and feedback vary." A general assumption in galaxy formation is that supernova and AGN feedback heat and eject gas, so the gas content of halos responds to feedback strength.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines PROPERTIES, STATISTICS, COEFFS, compute_statistics, predict_inv_mwdm, and fit_coeffs, and applies one deterministic closed-form computation to every simulation using that simulation's own statistics, with at most 8 statistics and 10 fitted constants, every one of them a statistic of the gas content of that simulation's subhalo population.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

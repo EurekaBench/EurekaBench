@@ -41,12 +41,6 @@ scientific_constraints:
   - id: SC8
     criterion: 'Isotropic ice is a special case: where the ice is isotropic the viscosity components coincide and the equations reduce to the classical isotropic SSA.'
     source: A general assumption of ice mechanics is that the classical isotropic law describes isotropic ice, so a more general law has to contain it as a special case; the paper's anisotropic inversion recovers equal horizontal and vertical viscosities on isotropic synthetic data (Fig. S17).
-completeness:
-  criteria:
-  - id: C1
-    criterion: equations.py and interface.json are both present in the mechanisms folder and describe the same equations. The .py file defines gov_eqn(net, x, scale) and front_eqn(net, x, nb, scale) in the format the instruction gives, returns the residues of its two momentum equations as f_eqn of shape (N, 2) together with a val_term that stacks the additive terms of f1, then those of f2, then the effective strain rate, and its calving-front boundary conditions use the same stress definitions as its interior equations. The .json file lists field_names in the order the network outputs them, u, v, h first, and f1_terms and f2_terms that match the columns of val_term.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

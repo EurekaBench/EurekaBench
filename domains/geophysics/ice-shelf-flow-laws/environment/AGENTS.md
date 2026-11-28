@@ -157,3 +157,15 @@ print("iterations", it + 1, "du", du, "dh", dh)
 
 Record with every saved file the inputs it was generated from and whether the
 iteration converged; a run that stopped at the iteration cap is not steady.
+
+## Equation interface
+
+Evaluation uses a sealed numeric JAX interface, preserving automatic differentiation. Use local functions, assignments, array slicing, arithmetic and static loops (at most10,000 iterations), with no reflection, I/O, callbacks or mutable module state. The interface declares4–128 fields and exactly3 terms per momentum equation, as above. Your source is limited to1MiB. Supported JAX transformations: `vjp`, `jvp`, `vmap`, `grad`, `value_and_grad`, `jacfwd`, `jacrev`, `hessian`, `jit`, `checkpoint`, `remat`. Array attributes are `shape`, `ndim`, `size`, `dtype`, `T`, with numeric reshaping/reduction methods and `.at[...].set/add/...` updates.
+
+`jax.numpy`: `abs`, `add`, `all`, `amax`, `amin`, `any`, `arange`, `arccos`, `arccosh`, `arcsin`, `arcsinh`, `arctan`, `arctan2`, `arctanh`, `argmax`, `argmin`, `argsort`, `array`, `asarray`, `bool_`, `broadcast_arrays`, `broadcast_to`, `cbrt`, `ceil`, `clip`, `column_stack`, `concatenate`, `conj`, `cos`, `cosh`, `cross`, `cumprod`, `cumsum`, `diag`, `diagonal`, `diff`, `divide`, `dot`, `dstack`, `e`, `einsum`, `exp`, `expand_dims`, `expm1`, `eye`, `fabs`, `float16`, `float32`, `float64`, `floor`, `fmod`, `full`, `full_like`, `gradient`, `hstack`, `identity`, `imag`, `inf`, `inner`, `int16`, `int32`, `int64`, `isfinite`, `isinf`, `isnan`, `linspace`, `log`, `log10`, `log1p`, `log2`, `logical_and`, `logical_not`, `logical_or`, `logical_xor`, `matmul`, `max`, `maximum`, `mean`, `min`, `minimum`, `mod`, `moveaxis`, `multiply`, `nan_to_num`, `negative`, `newaxis`, `ones`, `ones_like`, `outer`, `pad`, `pi`, `power`, `prod`, `real`, `reciprocal`, `remainder`, `repeat`, `reshape`, `rint`, `round`, `select`, `sign`, `sin`, `sinh`, `sort`, `sqrt`, `square`, `squeeze`, `stack`, `std`, `subtract`, `sum`, `swapaxes`, `take`, `take_along_axis`, `tan`, `tanh`, `tensordot`, `tile`, `trace`, `transpose`, `var`, `vdot`, `vstack`, `where`, `zeros`, `zeros_like`.
+
+`jax.lax`: `abs`, `add`, `broadcast_in_dim`, `clamp`, `concatenate`, `cond`, `convert_element_type`, `cos`, `div`, `dot_general`, `dynamic_index_in_dim`, `dynamic_slice`, `dynamic_slice_in_dim`, `dynamic_update_slice`, `exp`, `expm1`, `fori_loop`, `index_in_dim`, `integer_pow`, `log`, `log1p`, `logistic`, `max`, `min`, `mul`, `neg`, `pow`, `reduce_max`, `reduce_min`, `reduce_sum`, `reshape`, `rev`, `rsqrt`, `scan`, `select`, `sign`, `sin`, `slice`, `slice_in_dim`, `sqrt`, `stop_gradient`, `sub`, `switch`, `tanh`, `transpose`.
+
+`jax.nn`: `elu`, `gelu`, `hard_sigmoid`, `hard_silu`, `leaky_relu`, `log_softmax`, `normalize`, `relu`, `selu`, `sigmoid`, `silu`, `soft_sign`, `softmax`, `softplus`, `swish`.
+
+`jax.numpy.linalg`: `cholesky`, `det`, `eigh`, `eigvalsh`, `inv`, `matrix_power`, `norm`, `pinv`, `qr`, `slogdet`, `solve`, `svd`.

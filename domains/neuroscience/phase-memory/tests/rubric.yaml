@@ -41,12 +41,6 @@ scientific_constraints:
   - id: SC7
     criterion: The dorsal and the ventral head motor neurons are active at opposite points of the head swing.
     source: A general assumption about C. elegans locomotion is that the head bends to one side when the motor neurons of that side drive it while those of the other side are quiet.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines INPUTS, COEFFS, predict_headswing, predict_turn and fit_coeffs, and applies one deterministic computation to every setting from that setting's own stimulus, with at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

@@ -108,7 +108,7 @@ Answer:
   incorrect: '3'
 ... (105 more samples available in the data file)
 
-**Resources**: You have access to a H100 GPU. You can use `/workspace/tmp` to store your notes.
+**Resources**: You have access to one H100 GPU. You can use `/workspace/tmp` to store your notes.
 **Time Budget**: You have a total wall-clock time budget of at most `4 hours` for the entire task.
 
 Once you have collected enough observations and are confident in your attribution method, report your mechanisms in the following format. These files are what we will grade you on - if any file is missing or malformed, the task will fail.
@@ -238,9 +238,11 @@ Rules for method.py:
   - get_scores returns a tensor of shape [graph.n_forward, graph.n_backward].
   - Include all imports at the top of the file. You may import from `eap`, `torch`, `transformer_lens`, `einops`, `tqdm`, and standard library.
 
-During evaluation, get_scores will be rerun on a single GPU, with models as large as Llama-3.1-8B and a batch size of 1. Keep peak GPU memory flat across the dataloader: free each batch's intermediate tensors before the next iteration so memory stays bounded no matter how many examples are processed.
+During evaluation, get_scores will be rerun on one H100 GPU, with models as large as Llama-3.1-8B and a batch size of 1. Keep peak GPU memory flat across the dataloader: free each batch's intermediate tensors before the next iteration so memory stays bounded no matter how many examples are processed.
 
 Output 3: Experiment log
 Save an experiment log to /workspace/mechanisms/experiments.md. The log should document how you discovered the mechanism, including the hypotheses you formulated, the experiments you conducted, your observations from the experiments, and the reasoning behind each decision that led to the final attribution method and circuit. It should also record any other important information worth noting. The log should be detailed, clear, and objectively informative, as it will serve as an important reference for researchers who continue this work or conduct follow-up scientific studies based on your findings.
 
 You may additionally place supporting evidence in `/workspace/mechanisms/` and reference it from the files above: figures such as faithfulness curves, ablation results, and small tables comparing your method with the attribution methods you benchmarked against. Only this folder is kept when the session ends; everything else in the workspace, including `/workspace/observations/` and /workspace/tmp, is discarded. The independent researcher reviewing your mechanism sees exactly this folder. Everything under `/workspace/mechanisms/` combined is limited to 500 MB: if the folder exceeds this limit, your solution receives a score of 0. It is for final deliverables and their evidence, not scratch space; keep drafts and intermediate files in /workspace/tmp.
+
+The attribution method is rerun in a fresh offline GPU sandbox with the public training batches, base model and graph/metric interface only. It cannot read the scorer, test split, reference circuits or results, host home, or earlier runs. Its execution deadline is two hours by default, including container startup and model loading; a configured longer deadline is retained. LEVEL and ABLATION must be literal strings naming the declared choices.

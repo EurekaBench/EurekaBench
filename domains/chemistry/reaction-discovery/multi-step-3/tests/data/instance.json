@@ -1,0 +1,917 @@
+{
+ "id": 3,
+ "source": {
+  "dataset": "yarp_multi",
+  "network": "PC: propylene carbonate (C[C@H]1COC(=O)O1)",
+  "step1_reaction": "RUOJZAUFBMNUDX_31_0_1",
+  "step2_reaction": "XNWRZCQKQJHEGJ_22_0_0",
+  "level_of_theory": "M05-2X-D3/def2-SVP",
+  "reference": "YARP reaction database, figshare doi:10.6084/m9.figshare.14766624 (YARPv2.zip, public_version)",
+  "note": "step2 frames reordered to the step1 atom ordering via graph isomorphism (best heavy-atom-RMSD automorphism)",
+  "source_id": 13
+ },
+ "input_info": {
+  "reaction_equation_smiles": null,
+  "reactant_smiles": [
+   null
+  ],
+  "product_smiles": [
+   null
+  ],
+  "reaction_type": "multi-step PC decomposition (2 steps)",
+  "reactants": [
+   {
+    "name": null,
+    "smiles": null,
+    "n_atoms": 13,
+    "symbols": [
+     "C",
+     "C",
+     "C",
+     "C",
+     "O",
+     "O",
+     "O",
+     "H",
+     "H",
+     "H",
+     "H",
+     "H",
+     "H"
+    ],
+    "coordinates": [
+     [
+      1.13302,
+      -0.22731,
+      0.55264
+     ],
+     [
+      0.60754,
+      1.21548,
+      0.59937
+     ],
+     [
+      2.12285,
+      -0.47967,
+      -0.56677
+     ],
+     [
+      -1.0337,
+      -0.15414,
+      -0.16201
+     ],
+     [
+      -0.06789,
+      -0.96885,
+      0.31787
+     ],
+     [
+      -0.62018,
+      1.12969,
+      -0.10478
+     ],
+     [
+      -2.08515,
+      -0.50957,
+      -0.57367
+     ],
+     [
+      1.53634,
+      -0.54818,
+      1.51957
+     ],
+     [
+      0.41752,
+      1.56736,
+      1.62168
+     ],
+     [
+      1.26473,
+      1.92078,
+      0.08438
+     ],
+     [
+      3.05433,
+      0.07006,
+      -0.38259
+     ],
+     [
+      1.69829,
+      -0.14612,
+      -1.52339
+     ],
+     [
+      2.34919,
+      -1.54872,
+      -0.63623
+     ]
+    ],
+    "charge": 0,
+    "multiplicity": 1,
+    "energy_eV": null
+   }
+  ],
+  "products": [
+   {
+    "name": null,
+    "smiles": null,
+    "n_atoms": 13,
+    "symbols": [
+     "C",
+     "C",
+     "C",
+     "C",
+     "O",
+     "O",
+     "O",
+     "H",
+     "H",
+     "H",
+     "H",
+     "H",
+     "H"
+    ],
+    "coordinates": [
+     [
+      0.4961,
+      1.21924,
+      0.50794
+     ],
+     [
+      0.93236,
+      -0.14195,
+      0.03266
+     ],
+     [
+      -0.22126,
+      2.02862,
+      -0.57478
+     ],
+     [
+      -1.32555,
+      -1.01882,
+      -0.20821
+     ],
+     [
+      -1.78318,
+      -0.55587,
+      0.78958
+     ],
+     [
+      2.03344,
+      -0.58105,
+      0.08781
+     ],
+     [
+      -0.04442,
+      -0.92744,
+      -0.6154
+     ],
+     [
+      1.4136,
+      1.71617,
+      0.83571
+     ],
+     [
+      -1.88933,
+      -1.61362,
+      -0.94621
+     ],
+     [
+      -0.16795,
+      1.07334,
+      1.36958
+     ],
+     [
+      -1.16041,
+      1.55797,
+      -0.88895
+     ],
+     [
+      -0.46976,
+      3.02378,
+      -0.18614
+     ],
+     [
+      0.41621,
+      2.15459,
+      -1.45585
+     ]
+    ],
+    "charge": 0,
+    "multiplicity": 1,
+    "energy_eV": null
+   }
+  ]
+ },
+ "ground_truth": {
+  "n_steps": 2,
+  "steps": [
+   {
+    "reactant": {
+     "name": null,
+     "smiles": null,
+     "n_atoms": 13,
+     "symbols": [
+      "C",
+      "C",
+      "C",
+      "C",
+      "O",
+      "O",
+      "O",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H"
+     ],
+     "coordinates": [
+      [
+       1.13302,
+       -0.22731,
+       0.55264
+      ],
+      [
+       0.60754,
+       1.21548,
+       0.59937
+      ],
+      [
+       2.12285,
+       -0.47967,
+       -0.56677
+      ],
+      [
+       -1.0337,
+       -0.15414,
+       -0.16201
+      ],
+      [
+       -0.06789,
+       -0.96885,
+       0.31787
+      ],
+      [
+       -0.62018,
+       1.12969,
+       -0.10478
+      ],
+      [
+       -2.08515,
+       -0.50957,
+       -0.57367
+      ],
+      [
+       1.53634,
+       -0.54818,
+       1.51957
+      ],
+      [
+       0.41752,
+       1.56736,
+       1.62168
+      ],
+      [
+       1.26473,
+       1.92078,
+       0.08438
+      ],
+      [
+       3.05433,
+       0.07006,
+       -0.38259
+      ],
+      [
+       1.69829,
+       -0.14612,
+       -1.52339
+      ],
+      [
+       2.34919,
+       -1.54872,
+       -0.63623
+      ]
+     ],
+     "charge": 0,
+     "multiplicity": 1,
+     "energy_eV": null
+    },
+    "transition_state": {
+     "name": null,
+     "smiles": null,
+     "n_atoms": 13,
+     "symbols": [
+      "C",
+      "C",
+      "C",
+      "C",
+      "O",
+      "O",
+      "O",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H"
+     ],
+     "coordinates": [
+      [
+       0.986182,
+       -0.29362,
+       0.516878
+      ],
+      [
+       0.269564,
+       1.069931,
+       0.520558
+      ],
+      [
+       2.154932,
+       -0.343187,
+       -0.439605
+      ],
+      [
+       -1.167645,
+       -0.305515,
+       0.074198
+      ],
+      [
+       -0.104371,
+       -1.086021,
+       0.011589
+      ],
+      [
+       -0.338746,
+       1.308527,
+       -0.577208
+      ],
+      [
+       -2.299805,
+       -0.398524,
+       -0.173872
+      ],
+      [
+       1.238142,
+       -0.649961,
+       1.523355
+      ],
+      [
+       -0.785346,
+       0.462108,
+       1.259532
+      ],
+      [
+       0.708526,
+       1.887939,
+       1.120017
+      ],
+      [
+       2.982121,
+       0.260904,
+       -0.047338
+      ],
+      [
+       1.838914,
+       0.056118,
+       -1.409242
+      ],
+      [
+       2.502828,
+       -1.374621,
+       -0.56257
+      ]
+     ],
+     "charge": 0,
+     "multiplicity": 1,
+     "energy_eV": -10373.437197
+    },
+    "product": {
+     "name": null,
+     "smiles": null,
+     "n_atoms": 13,
+     "symbols": [
+      "C",
+      "C",
+      "C",
+      "C",
+      "O",
+      "O",
+      "O",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H"
+     ],
+     "coordinates": [
+      [
+       0.97987,
+       -0.14355,
+       0.40324
+      ],
+      [
+       0.82613,
+       1.35085,
+       0.16812
+      ],
+      [
+       2.25694,
+       -0.66304,
+       -0.23903
+      ],
+      [
+       -1.3409,
+       -0.55997,
+       0.32131
+      ],
+      [
+       -0.10954,
+       -0.83737,
+       -0.16152
+      ],
+      [
+       -0.17711,
+       1.84763,
+       -0.25053
+      ],
+      [
+       -2.33069,
+       -0.95422,
+       -0.20301
+      ],
+      [
+       1.01929,
+       -0.29813,
+       1.49952
+      ],
+      [
+       -1.31828,
+       0.0231,
+       1.26299
+      ],
+      [
+       1.72358,
+       1.96024,
+       0.41383
+      ],
+      [
+       3.13328,
+       -0.14898,
+       0.17292
+      ],
+      [
+       2.21642,
+       -0.50358,
+       -1.32213
+      ],
+      [
+       2.35388,
+       -1.73507,
+       -0.0485
+      ]
+     ],
+     "charge": 0,
+     "multiplicity": 1,
+     "energy_eV": null
+    },
+    "activation_energy": {
+     "value": 97.4552,
+     "unit": "kcal/mol",
+     "type": "DFT barrier E(TS)-E(reactant IRC endpoint), M05-2X-D3/def2-SVP"
+    }
+   },
+   {
+    "reactant": {
+     "name": null,
+     "smiles": null,
+     "n_atoms": 13,
+     "symbols": [
+      "C",
+      "C",
+      "C",
+      "C",
+      "O",
+      "O",
+      "O",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H"
+     ],
+     "coordinates": [
+      [
+       -0.03996,
+       0.7582,
+       0.5689
+      ],
+      [
+       1.1699,
+       -0.17499,
+       0.56923
+      ],
+      [
+       -0.02272,
+       1.69199,
+       -0.61703
+      ],
+      [
+       -1.42067,
+       -0.99793,
+       -0.16413
+      ],
+      [
+       -1.26519,
+       0.01077,
+       0.7003
+      ],
+      [
+       2.1803,
+       0.09535,
+       -0.00836
+      ],
+      [
+       -0.59442,
+       -1.35001,
+       -0.95596
+      ],
+      [
+       0.0017,
+       1.32892,
+       1.50677
+      ],
+      [
+       -2.41123,
+       -1.46907,
+       -0.03275
+      ],
+      [
+       1.06271,
+       -1.09306,
+       1.18639
+      ],
+      [
+       0.02283,
+       1.12087,
+       -1.54718
+      ],
+      [
+       -0.91068,
+       2.33296,
+       -0.61817
+      ],
+      [
+       0.87741,
+       2.31271,
+       -0.55536
+      ]
+     ],
+     "charge": 0,
+     "multiplicity": 1,
+     "energy_eV": null
+    },
+    "transition_state": {
+     "name": null,
+     "smiles": null,
+     "n_atoms": 13,
+     "symbols": [
+      "C",
+      "C",
+      "C",
+      "C",
+      "O",
+      "O",
+      "O",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H"
+     ],
+     "coordinates": [
+      [
+       0.442682,
+       1.080257,
+       0.388505
+      ],
+      [
+       1.001425,
+       -0.28997,
+       0.247803
+      ],
+      [
+       -0.397706,
+       1.863298,
+       -0.504158
+      ],
+      [
+       -1.273113,
+       -1.054119,
+       -0.149683
+      ],
+      [
+       -1.670573,
+       -0.229021,
+       0.65553
+      ],
+      [
+       2.178079,
+       -0.567019,
+       -0.001744
+      ],
+      [
+       -0.064156,
+       -1.091566,
+       -0.621052
+      ],
+      [
+       0.82114,
+       1.575982,
+       1.287201
+      ],
+      [
+       -1.928292,
+       -1.84998,
+       -0.551869
+      ],
+      [
+       0.567735,
+       -0.546024,
+       1.302759
+      ],
+      [
+       -0.75578,
+       1.29719,
+       -1.365545
+      ],
+      [
+       -1.209437,
+       2.385383,
+       0.015555
+      ],
+      [
+       0.318108,
+       2.6415,
+       -0.844779
+      ]
+     ],
+     "charge": 0,
+     "multiplicity": 1,
+     "energy_eV": -10373.003212
+    },
+    "product": {
+     "name": null,
+     "smiles": null,
+     "n_atoms": 13,
+     "symbols": [
+      "C",
+      "C",
+      "C",
+      "C",
+      "O",
+      "O",
+      "O",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H",
+      "H"
+     ],
+     "coordinates": [
+      [
+       0.4961,
+       1.21924,
+       0.50794
+      ],
+      [
+       0.93236,
+       -0.14195,
+       0.03266
+      ],
+      [
+       -0.22126,
+       2.02862,
+       -0.57478
+      ],
+      [
+       -1.32555,
+       -1.01882,
+       -0.20821
+      ],
+      [
+       -1.78318,
+       -0.55587,
+       0.78958
+      ],
+      [
+       2.03344,
+       -0.58105,
+       0.08781
+      ],
+      [
+       -0.04442,
+       -0.92744,
+       -0.6154
+      ],
+      [
+       1.4136,
+       1.71617,
+       0.83571
+      ],
+      [
+       -1.88933,
+       -1.61362,
+       -0.94621
+      ],
+      [
+       -0.16795,
+       1.07334,
+       1.36958
+      ],
+      [
+       -1.16041,
+       1.55797,
+       -0.88895
+      ],
+      [
+       -0.46976,
+       3.02378,
+       -0.18614
+      ],
+      [
+       0.41621,
+       2.15459,
+       -1.45585
+      ]
+     ],
+     "charge": 0,
+     "multiplicity": 1,
+     "energy_eV": null
+    },
+    "activation_energy": {
+     "value": 87.7026,
+     "unit": "kcal/mol",
+     "type": "DFT barrier E(TS)-E(reactant IRC endpoint), M05-2X-D3/def2-SVP"
+    }
+   }
+  ],
+  "reaction_energy": {
+   "value": 7.2225,
+   "unit": "kcal/mol",
+   "type": "E(final product IRC endpoint)-E(reactant IRC endpoint), electronic, M05-2X-D3/def2-SVP"
+  }
+ },
+ "catalyst_pool": [
+  {
+   "name": "water",
+   "smiles": "O",
+   "role": "proton shuttle",
+   "charge": 0
+  },
+  {
+   "name": "formic acid",
+   "smiles": "O=CO",
+   "role": "general acid / bifunctional proton shuttle",
+   "charge": 0
+  },
+  {
+   "name": "phenol",
+   "smiles": "Oc1ccccc1",
+   "role": "weak Bronsted acid / H-bond donor",
+   "charge": 0
+  },
+  {
+   "name": "ammonia",
+   "smiles": "N",
+   "role": "Bronsted base with N-H (base-assisted proton shuttle)",
+   "charge": 0
+  },
+  {
+   "name": "trimethylamine",
+   "smiles": "CN(C)C",
+   "role": "tertiary amine base (no N-H, cannot shuttle)",
+   "charge": 0
+  },
+  {
+   "name": "pyridine",
+   "smiles": "c1ccncc1",
+   "role": "aromatic Bronsted base / nucleophilic catalyst",
+   "charge": 0
+  },
+  {
+   "name": "DMAP",
+   "smiles": "CN(C)c1ccncc1",
+   "role": "nucleophilic catalyst",
+   "charge": 0
+  },
+  {
+   "name": "imidazole",
+   "smiles": "c1c[nH]cn1",
+   "role": "bifunctional tautomeric proton shuttle",
+   "charge": 0
+  },
+  {
+   "name": "DBU",
+   "smiles": "C1CCC2=NCCCN2CC1",
+   "role": "strong neutral amidine base",
+   "charge": 0
+  },
+  {
+   "name": "urea",
+   "smiles": "NC(N)=O",
+   "role": "H-bond-donor organocatalyst",
+   "charge": 0
+  },
+  {
+   "name": "pyrrolidine",
+   "smiles": "C1CCNC1",
+   "role": "secondary amine (enamine/iminium catalysis)",
+   "charge": 0
+  },
+  {
+   "name": "L-proline",
+   "smiles": "OC(=O)[C@@H]1CCCN1",
+   "role": "bifunctional amine + carboxylic acid",
+   "charge": 0
+  },
+  {
+   "name": "TBD",
+   "smiles": "C12=NCCCN1CCCN2",
+   "role": "bicyclic guanidine superbase with an N-H",
+   "charge": 0
+  },
+  {
+   "name": "DABCO",
+   "smiles": "C1CN2CCN1CC2",
+   "role": "bicyclic tertiary diamine nucleophile",
+   "charge": 0
+  },
+  {
+   "name": "pyridine N-oxide",
+   "smiles": "[O-][n+]1ccccc1",
+   "role": "Lewis-base O-nucleophile, net-neutral ylide",
+   "charge": 0
+  },
+  {
+   "name": "squaramide",
+   "smiles": "CNC1=C(NC)C(=O)C1=O",
+   "role": "rigid dual H-bond donor",
+   "charge": 0
+  },
+  {
+   "name": "MacMillan imidazolidinone",
+   "smiles": "CC(C)(C)[C@@H]1N[C@@H](Cc2ccccc2)C(=O)N1C",
+   "role": "iminium LUMO-lowering catalyst",
+   "charge": 0
+  },
+  {
+   "name": "diphenylprolinol",
+   "smiles": "OC(c1ccccc1)(c1ccccc1)[C@@H]1CCCN1",
+   "role": "Jorgensen-Hayashi core (no silyl/CF3 groups)",
+   "charge": 0
+  },
+  {
+   "name": "quinine",
+   "smiles": "COc1ccc2nccc([C@@H](O)[C@H]3C[C@@H]4CCN3C[C@@H]4C=C)c2c1",
+   "role": "cinchona bifunctional base + H-bond donor",
+   "charge": 0
+  },
+  {
+   "name": "BINOL",
+   "smiles": "Oc1ccc2ccccc2c1-c1c(O)ccc2ccccc12",
+   "role": "bidentate diol H-bond donor / weak Bronsted acid",
+   "charge": 0
+  },
+  {
+   "name": "cyclohexylamine",
+   "smiles": "NC1CCCCC1",
+   "role": "primary amine (imine-route enamine catalysis)",
+   "charge": 0
+  },
+  {
+   "name": "L-histidine",
+   "smiles": "N[C@@H](Cc1c[nH]cn1)C(=O)O",
+   "role": "trifunctional imidazole + amine + acid",
+   "charge": 0
+  },
+  {
+   "name": "guanidine",
+   "smiles": "NC(N)=N",
+   "role": "strong base with dual N-H",
+   "charge": 0
+  },
+  {
+   "name": "acetic acid",
+   "smiles": "CC(=O)O",
+   "role": "general acid",
+   "charge": 0
+  }
+ ]
+}

@@ -2,32 +2,81 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
-    "github.com", "www.github.com", "raw.githubusercontent.com", "codeload.github.com",
-    "objects.githubusercontent.com", "github.io", "pypi.org", "pypi.python.org", "files.pythonhosted.org",
-    "registry.npmjs.org", "conda.anaconda.org", "anaconda.org", "torax.readthedocs.io", "readthedocs.io",
-    "readthedocs.org", "deepmind.google", "deepmind.com", "www.deepmind.com", "openfusiontoolkit.github.io",
-    "julialang.org", "www.julialang.org", "docs.julialang.org", "pkg.julialang.org", "juliahub.com",
-    "julialang-s3.julialang.org", "cambridge.org", "www.cambridge.org", "static.cambridge.org",
-    "resolve.cambridge.org", "core.cambridge.org", "cfs.energy", "www.cfs.energy", "psfc.mit.edu",
-    "www.psfc.mit.edu", "ga.com", "www.ga.com", "d3dfusion.org", "www.d3dfusion.org", "epfl.ch",
-    "www.epfl.ch", "spc.epfl.ch", "ipp.mpg.de", "www.ipp.mpg.de", "euro-fusion.org", "www.euro-fusion.org",
-    "ukaea.uk", "www.ukaea.uk", "ccfe.ukaea.uk", "iaea.org", "www.iaea.org", "nucleus.iaea.org",
-    "journals.aps.org", "aps.org", "www.aps.org", "iopscience.iop.org", "iop.org", "www.iop.org",
-    "pubs.aip.org", "aip.org", "www.aip.org", "aip.scitation.org", "sciencedirect.com",
-    "www.sciencedirect.com", "link.springer.com", "springer.com", "www.springer.com", "nature.com",
-    "www.nature.com", "zenodo.org", "www.zenodo.org", "osti.gov", "www.osti.gov", "arxiv.org",
-    "www.arxiv.org", "export.arxiv.org", "semanticscholar.org", "www.semanticscholar.org",
-    "api.semanticscholar.org", "openalex.org", "api.openalex.org", "crossref.org", "api.crossref.org",
-    "doi.org", "dx.doi.org", "scholar.google.com", "scholar.archive.org", "researchgate.net",
-    "www.researchgate.net", "sci-hub.st", "sci-hub.ru",
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "github.io",
+    "pypi.org",
+    "pypi.python.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "anaconda.org",
+    "readthedocs.io",
+    "readthedocs.org",
+    "deepmind.google",
+    "deepmind.com",
+    "julialang.org",
+    "juliahub.com",
+    "cambridge.org",
+    "cfs.energy",
+    "psfc.mit.edu",
+    "ga.com",
+    "d3dfusion.org",
+    "epfl.ch",
+    "ipp.mpg.de",
+    "euro-fusion.org",
+    "ukaea.uk",
+    "iaea.org",
+    "aps.org",
+    "iop.org",
+    "aip.org",
+    "aip.scitation.org",
+    "sciencedirect.com",
+    "springer.com",
+    "nature.com",
+    "zenodo.org",
+    "osti.gov",
+    "arxiv.org",
+    "semanticscholar.org",
+    "openalex.org",
+    "crossref.org",
+    "doi.org",
+    "scholar.google.com",
+    "researchgate.net",
+    "sci-hub.st",
+    "sci-hub.ru",
+    "archive.org",
+    "archive.today",
+    "archive.is",
+    "archive.ph",
+    "archive.vn",
+    "archive.li",
+    "archive.md",
+    "archive.fo",
+    "ar5iv.org",
+    "alphaxiv.org",
+    "huggingface.co",
+    "hf.co",
+    "arxiv-vanity.com",
+    "papers.cool",
+    "arxiver.net",
+    "emergentmind.com",
 ]
 task_vocabulary = ["google-deepmind/torax", "2406.06718", "TORAX", "TokaMaker", "Open FUSION Toolkit", "GPEC", "DIII-D"]
 
 [metadata.simulator]
 name = "torax-edge"
+
+[metadata.judge]
+evaluation = "host"
+code_in_insights = true
+gpu_phases = ["si"]
+timeout_sec = 7200
 
 [[metadata.source_literature]]
 titles = ["The Negative Triangularity Tokamak Path for Fusion Pilot Plants: Experimental Progress and Future Prospects", "The negative triangularity tokamak path for fusion pilot plants"]
@@ -108,6 +157,11 @@ authors = ["Park", "Boozer", "Glasser", "Logan"]
 years = [2007]
 venues = ["Physics of Plasmas", "Phys Plasmas"]
 ids = ["10.1063/1.2732170"]
+
+[[metadata.source_literature]]
+titles = ["EurekaBench: Measuring Agentic Ability to Discover New Scientific Insights"]
+phrases = ["EurekaBench", "Eureka Bench"]
+ids = ["2610.00492", "2602.00785", "EurekaBench/EurekaBench", "eurekabench.github.io"]
 
 [agent]
 timeout_sec = 14400

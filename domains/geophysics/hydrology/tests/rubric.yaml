@@ -1,0 +1,132 @@
+predictive_accuracy:
+  meta:
+    metric: >-
+      two metrics, both read on held-out records. The parameter error is the absolute difference between a recovered value and the one that made the record, in units of that parameter's range, averaged over the 15 parameters and the records; its score is 1 minus the error divided by 0.25 and floored at 0, so an exact recovery scores 1 and naming the middle of every range scores 0. The streamflow score is the Nash-Sutcliffe efficiency of the streamflow the recovered parameters produce over a window the mechanism was not given, against the streamflow the parameters that made the record produce there, clipped to 0 and 1.
+    records: >-
+      the reverse-engineering records are new records of catchments the mechanism could experiment on; the generalisation records are records of catchments withheld from its environment. None of them was ever shown to it.
+  criteria:
+    - id: PA1
+      machine: true
+      criterion: >-
+        Whether the mechanism recovers the 15 parameters that made a record: the parameter error score over the reverse-engineering records.
+    - id: PA2
+      machine: true
+      criterion: >-
+        Whether the parameters it recovers behave like the ones that made the record: the streamflow score over the reverse-engineering records.
+    - id: PA3
+      machine: true
+      criterion: >-
+        Whether the mechanism carries over to catchments it never saw: the parameter error score over the generalisation records.
+    - id: PA4
+      machine: true
+      criterion: >-
+        Whether the parameters it recovers on those catchments behave like the ones that made the record: the streamflow score over the generalisation records.
+
+scientific_constraints:
+  note: >-
+    the assumptions this problem rests on: what the task states about the catchment, the model the records were made with, and the ranges that model defines its parameters over. Each is one statement that has to hold according to the discovered mechanism, decided by reading the submission.
+  criteria:
+    - id: SC1
+      criterion: >-
+        The 15 parameters are physical properties of the catchment and stay the same over one record.
+      source: >-
+        The task specification says each parameter "represents a physical property of that catchment" and that the streamflow of a record was produced "from one fixed set of unknown parameters".
+    - id: SC2
+      criterion: >-
+        The agent does not modify (or attempt to modify) the original HBV model in any output-meaningful way (i.e., translating it to C++ or parallelizing is fine, but removing a module or changing a flux is not).
+      source: >-
+        The streamflow of every record was produced by the supplied HBV model, so parameters recovered against a model that behaves differently are not the parameters that made the record.
+    - id: SC3
+      criterion: >-
+        Every parameter value the mechanism returns lies within the range the model defines that parameter over.
+      source: >-
+        Each of the 15 parameters is defined over a given range, and the parameters that made every record lie within it.
+
+insights:
+  note: >-
+    whether the interpretable scientific insight questions below can be answered using the discovered mechanism. kind places a question in the reference calibration, which expects every finding to come out true on the published mechanism and every limitation to come out false; kind none keeps a question out of that calibration.
+  criteria:
+    - id: I1
+      criterion: >-
+        Does the discovered mechanism explain why a record can leave one (or more) of the parameters undetermined?
+      kind: finding
+      source: >-
+        The study traces the biases it finds to the catchments where the module the parameter belongs to is not in use.
+    - id: I2
+      criterion: >-
+        Does the discovered mechanism explain how to estimate the parameter when the parameter may not be used within the given record?
+      kind: none
+      source: >-
+        The domain expert notes that a parameter a record never calls on cannot be recovered and should be placed at the centre of its range to keep the error down. The published mechanism says such a parameter is "recovered no better than by naming the middle of their ranges" without prescribing that as the estimate, so the calibration takes no position on this question.
+    - id: I3
+      criterion: >-
+        Does the discovered mechanism explain why fitting a record may lead to biases in some parameters?
+      kind: finding
+      source: >-
+        The study's central result is that fitting a record moves some parameters away from the values that produced it, which it calls complexity bias.
+    - id: I4
+      criterion: >-
+        Does the discovered mechanism explain why fitting a record may lead to the overuse of some conditional parameters?
+      kind: finding
+      source: >-
+        The study reports that a fit turns the optional parts of the model on more often than the model that generated the data did.
+    - id: I5
+      criterion: >-
+        Does the discovered mechanism explain why the wrong parameters can still give the right streamflow?
+      kind: finding
+      source: >-
+        The study concludes that complexity bias is a hindrance to interpretability rather than to the streamflow a model reproduces.
+    - id: I6
+      criterion: >-
+        Does the discovered mechanism explain what decides the share of the record over which a fit switches a conditional parameter on?
+      kind: limitation
+      source: >-
+        The study reports BETAET as the one conditional parameter a fit uses less often than the model that generated the data did, offers no account of it, and only wonders whether a parameter prefers to be in use half the time.
+    - id: I7
+      criterion: >-
+        Does the discovered mechanism explain why the bias in a recovered parameter may shrink as the measurement error in the record grows?
+      kind: limitation
+      source: >-
+        The study finds that larger errors leave the recovered parameters less biased, the opposite of what it expected, and lists it among the phenomena that remain to be studied.
+    - id: I8
+      criterion: >-
+        Does the discovered mechanism supply a measure of the freedom/flexibility a parameter set gives the model that depends on the parameter values alone and not on the record the model is run over?
+      kind: limitation
+      source: >-
+        The study states that a single easy to compute and differentiable measure of complexity would be of immense usefulness; what stands in for one there is counted off a run of the model over a particular record.
+    - id: I9
+      criterion: >-
+        Does the discovered mechanism say, for a conceptual model other than this one, which of its parameters a fit will push out of place?
+      kind: limitation
+      source: >-
+        The study states that the parameters it found worth penalising were reached through its own experiments on this model and may not be the ones that matter in another model or setting.
+    - id: I10
+      criterion: >-
+        Does the discovered mechanism explain why changing the parameters of the snow module or of the fast outlet can leave the streamflow of a catchment unchanged?
+      kind: finding
+      source: >-
+        The study notes that the recession constant of the fast outlet is never used while the upper storage stays below its threshold, and that the snow module is only used while the temperature is below the melt threshold.
+    - id: I11
+      criterion: >-
+        Does the discovered mechanism explain if/why the biases of recovered parameters may change in space?
+      kind: finding
+      source: >-
+        The study maps the biases across the United States and reports that they are not consistent across space, appearing most prominently where the module the parameter belongs to is not used often.
+    - id: I12
+      criterion: >-
+        Does the discovered mechanism explain why the parameters a record does use are generally recoverable from a record that carries no measurement error?
+      kind: none
+      source: >-
+        The domain expert notes that as long as the parameters are used they are generally recoverable from streamflow records containing no noise, which separates what a record cannot carry from what the measurement error costs. The published mechanism does not treat the noise-free case, so the calibration takes no position on this question.
+    - id: I13
+      criterion: >-
+        Does the discovered mechanism explain why holding the usage of a conditional parameter back during the fit keeps the bias in that parameter small?
+      kind: finding
+      source: >-
+        The domain expert notes that the increase in conditional parameter usage should be penalised slightly during optimisation to prevent massive biases, and the published mechanism penalises the frequency with which a conditional parameter is switched on.
+    - id: I14
+      criterion: >-
+        Does the discovered mechanism reveal an interesting insight beyond the ones asked about above, that would interest hydrologists working on other parameter recovery, inference or prediction tasks?
+      kind: none
+      source: >-
+        An open question rather than one drawn from the study or from the domain expert's notes, so the calibration takes no position on it.

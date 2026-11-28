@@ -85,3 +85,6 @@ scientific_constraints:
   - id: SC8
     criterion: The fusion power rises with both the density and the temperature.
     source: A general assumption about deuterium-tritium plasmas is that the reaction rate grows with the density of both reactants and with their temperature over this range.
+  - id: SC9
+    criterion: The executable mechanism uses at most ten independently fitted quantities.
+    source: The task specification counts learned values even when they are encoded in a calculation.

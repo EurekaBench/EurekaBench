@@ -30,6 +30,7 @@ packages = ["eurekabench"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "domains" = "eurekabench/domains"
+"configs/codex_models.json" = "eurekabench/configs/codex_models.json"
 
 [tool.uv]
-cache-keys = [{ file = "pyproject.toml" }, { file = "eurekabench/**" }, { file = "domains/**" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "eurekabench/**" }, { file = "domains/**" }, { file = "configs/**" }]

@@ -1,0 +1,10 @@
+{
+  "model": "AIMNet2-rxn",
+  "file": "aimnet2_rxn.jpt",
+  "sha256": "97a99bafd4a9f93eac370230cdb5fa5d5c99021c30d22b818903d9ef7eb37cb5",
+  "bytes": 8899802,
+  "format": "original TorchScript model; unchanged scientific potential",
+  "source_paper": "AIMNet2-rxn: A Machine Learned Potential for Generalized Reaction Modeling on a Millions-of-Pathways Scale",
+  "upstream": "https://github.com/isayevlab/aimnetcentral",
+  "agent_access": "host-side simulator only; never mounted in scientist or judge workspace"
+}

@@ -1,3 +1,4 @@
 /jobs/
 __pycache__/
 *.pyc
+/tests/

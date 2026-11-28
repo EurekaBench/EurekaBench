@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import sys
+import threading
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,8 +10,6 @@ from urllib.parse import unquote
 import fire
 
 MERGED_SETTINGS = ("connection_polarity_override", "connection_number_scaling", "param_overrides")
-PING = b'{"method": "__ping__", "params": {}}'
-HOSTS = b'{"method": "__hosts__", "params": {}}'
 ARCHIVE = "/archive/"
 
 
@@ -38,6 +37,9 @@ def serve(simulator, port, export_dir, export_prefix, work_dir, settings="{}"):
 
 def methods_handler(module, instance, commands, defaults):
     handlers = {name: getattr(instance, name) for name in commands}
+    # One simulator owns native-library state (including JAX and NetCDF/HDF5).
+    # HTTP requests may overlap, but calls into that instance must not.
+    rpc_lock = threading.Lock()
 
     def simulate_network(**params):
         if "parameter_set" in defaults:
@@ -62,7 +64,9 @@ def methods_handler(module, instance, commands, defaults):
                 reply = {"success": False, "error": "request rejected"}
             else:
                 try:
-                    reply = {"success": True, "result": handlers[method](**body.get("params", {}))}
+                    with rpc_lock:
+                        result = handlers[method](**body.get("params", {}))
+                    reply = {"success": True, "result": result}
                 except Exception as exc:
                     traceback.print_exc()
                     reply = {"success": False, "error": str(exc)}
@@ -84,8 +88,9 @@ def methods_handler(module, instance, commands, defaults):
                 self.end_headers()
                 return
             try:
-                status, headers, body = instance.passthrough(verb, unquote(self.path[len(ARCHIVE) - 1:]),
-                                                             dict(self.headers))
+                with rpc_lock:
+                    status, headers, body = instance.passthrough(verb, unquote(self.path[len(ARCHIVE) - 1:]),
+                                                                 dict(self.headers))
             except Exception as exc:
                 traceback.print_exc()
                 status, headers, body = 502, {"Content-Type": "text/plain"}, str(exc).encode()
@@ -105,6 +110,8 @@ def methods_handler(module, instance, commands, defaults):
 
 
 def rest_handler(instance, commands):
+    rpc_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             return
@@ -127,11 +134,26 @@ def rest_handler(instance, commands):
             command = self.path.lstrip("/")
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) or b"{}"
-            if command == "" and raw == PING:
-                self.reply(200, {"success": True, "result": "pong"})
-                return
-            if command == "" and raw == HOSTS:
-                self.reply(200, {"success": True, "result": list(getattr(instance, "extra_hosts", list)())})
+            # The common verifier uses a JSON method envelope. Keep the public
+            # REST API unchanged and use the same explicit command allowlist.
+            if command == "":
+                try:
+                    envelope = json.loads(raw)
+                    method = envelope.get("method")
+                    if method == "__ping__":
+                        self.reply(200, {"success": True, "result": "pong"})
+                        return
+                    if method == "__hosts__":
+                        self.reply(200, {"success": True, "result": list(getattr(instance, "extra_hosts", list)())})
+                        return
+                    if method not in commands:
+                        self.reply(200, {"success": False, "error": "request rejected"})
+                        return
+                    with rpc_lock:
+                        result = getattr(instance, method)(**envelope.get("params", {}))
+                    self.reply(200, {"success": True, "result": result})
+                except Exception as exc:
+                    self.reply(200, {"success": False, "error": f"{type(exc).__name__}: {exc}"})
                 return
             if command not in commands:
                 self.reply(404, {"error": f"unknown command {command!r}; "
@@ -143,7 +165,8 @@ def rest_handler(instance, commands):
                 self.reply(400, {"error": f"body is not valid JSON: {exc}"})
                 return
             try:
-                result = getattr(instance, command)(**payload)
+                with rpc_lock:
+                    result = getattr(instance, command)(**payload)
                 self.reply(200, result)
             except (ValueError, TypeError) as exc:
                 self.reply(400, {"error": f"{type(exc).__name__}: {exc}"})

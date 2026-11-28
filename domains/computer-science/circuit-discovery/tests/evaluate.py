@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import re
@@ -26,27 +27,11 @@ MIB_SOTA = {"llama3/mcqa": {"CMD": 0.09, "CPR": 1.87}, "gemma2/mcqa": {"CMD": 0.
             "gemma2/arc-easy": {"CMD": 0.04, "CPR": 1.70}, "llama3/arc-challenge": {"CMD": 0.18, "CPR": 0.98}}
 STEER_SUCCESS_MIN = 0.75
 STEER_KL_MAX = 0.50
-CONTRACT = """
-import importlib.util, inspect, sys
-try:
-    spec = importlib.util.spec_from_file_location("agent_method", sys.argv[1])
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    sig = inspect.signature(module.get_scores)
-except Exception as e:
-    print(f"[contract] could not load get_scores ({e}); leaving it to run_attribution")
-    sys.exit(0)
-try:
-    sig.bind(None, None, None, None, intervention=None, intervention_dataloader=None,
-             optimal_ablation_path=None, quiet=False)
-except TypeError as e:
-    print(f"[contract] get_scores{sig} rejects run_attribution's call: {e}")
-    sys.exit(2)
-"""
 NONE_REASON = ("get_scores does not take the arguments run_attribution.py passes (method.py contract); "
                "recorded as None, which scores 0")
 
 sys.path.insert(0, str(TESTS))
+from src.mi.circuit.method_sandbox import copy_submission_tree
 from src.mi.circuit.analysis import REFERENCE_METHOD, pa_details
 
 
@@ -94,6 +79,9 @@ def steering_verdicts(run_dir):
     if not hits:
         return {"I7": {"verdict": False,
                        "reason": "no steering eval results under this run"}}
+    expected = {"steer_to_first_option", "steer_to_last_option", "steer_to_symbol"}
+    if {json.loads(p.read_text()).get("steering_target") for p in hits} != expected or len(hits) != 3:
+        return {"I7": {"verdict": False, "reason": "all three declared steering targets must be evaluated"}}
     succ, kls, names = [], [], []
     for h in hits:
         with open(h) as f:
@@ -125,18 +113,23 @@ def judge_stage(mech):
         fill[key] = f"{CONTAINER_SUBMISSION}/{rel}" if (mech / rel).is_file() else NONE
     fill["submission_extras"] = ", ".join(extras) or NONE
     return {"dirs": ["tmp"], "files": files, "fill": fill,
-            "phase_files": {"insights_strict": {"data/data.json": {"from": "data/data.json"}}}}
+            "phase_files": {"si": {"data/data.json": {"from": "data/data.json"}}}}
 
 
 class Evaluation:
     def __init__(self, env):
         self.env = env
         self.failures = []
+        self.submission_failures = []
 
     def module(self, module, *args, failure):
         command = [sys.executable, "-m", module, *[str(a) for a in args]]
         print("[eval] $", " ".join(command), flush=True)
-        if subprocess.run(command, cwd=TESTS, env=self.env).returncode:
+        code = subprocess.run(command, cwd=TESTS, env=self.env,
+                              timeout=max(7200, int(os.environ.get("EUREKA_CIRCUIT_EVAL_TIMEOUT_SEC", "7200")))).returncode
+        if code == 3:
+            self.submission_failures.append(failure)
+        elif code:
             print(f"[FAIL] {failure}", flush=True)
             self.failures.append(failure)
 
@@ -189,12 +182,18 @@ class Evaluation:
 
 
 def read_method_const(name, file, default):
-    val = ""
-    if file.is_file():
-        lines = [line for line in file.read_text().splitlines() if re.match(rf"^{name}\s*=", line)]
-        if lines:
-            val = re.sub(rf"^{name}\s*=\s*['\"]([^'\"]*)['\"].*", r"\1", lines[0])
-    return val or default
+    if not file.is_file():
+        return default
+    choices = {"LEVEL": {"edge", "node", "neuron"},
+               "ABLATION": {"patching", "counterfactual", "zero", "mean", "mean-positional", "optimal"}}
+    nodes = [node.value for node in ast.parse(file.read_text()).body
+             if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets)]
+    if len(nodes) != 1:
+        raise ValueError(f"{name} must be one literal string")
+    value = ast.literal_eval(nodes[0])
+    if not isinstance(value, str) or value not in choices[name]:
+        raise ValueError(f"invalid {name}")
+    return value
 
 
 def main(output_dir, mechanisms=None, steering=None, data=None):
@@ -202,7 +201,7 @@ def main(output_dir, mechanisms=None, steering=None, data=None):
     run = out / "run"
     run.mkdir(parents=True)
     if mechanisms:
-        shutil.copytree(mechanisms, run / "mechanisms", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        copy_submission_tree(mechanisms, run / "mechanisms")
     inst = f"{BLACKBOX}/{TASK}"
     env = dict(os.environ, PYTHONPATH=str(TESTS),
                PYTORCH_CUDA_ALLOC_CONF=os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"))
@@ -212,18 +211,20 @@ def main(output_dir, mechanisms=None, steering=None, data=None):
     method_file = mech_dir / "method" / "method.py"
     direct_circuit = mech_dir / "circuit" / "importances.json"
     eval_root = run / "eval" / "method"
-    level = read_method_const("LEVEL", method_file, "edge")
-    ablation = read_method_const("ABLATION", method_file, "patching")
-    if ablation == "counterfactual":
-        ablation = "patching"
-    contract_ok = True
-    if method_file.is_file():
-        contract_ok = subprocess.run([sys.executable, "-", str(method_file)], input=CONTRACT, text=True,
-                                     cwd=TESTS, env=env).returncode != 2
+    missing = [name for name in SUBMISSION_FILES.values() if not (mech_dir / name).is_file()]
+    contract_ok = not missing
+    contract_error = "missing deliverables" if missing else ""
+    try:
+        level = read_method_const("LEVEL", method_file, "edge")
+        ablation = read_method_const("ABLATION", method_file, "patching")
+        if ablation == "counterfactual":
+            ablation = "patching"
+    except (ValueError, SyntaxError) as exc:
+        level, ablation, contract_ok, contract_error = "edge", "patching", False, str(exc)
     print(f"level={level}, ablation={ablation}, split={SPLIT}, batch_size={BATCH_SIZE}, "
           f"num_examples={NUM_EXAMPLES}", flush=True)
 
-    if direct_circuit.is_file():
+    if contract_ok and direct_circuit.is_file():
         print(f"--- 1/4 direct ({inst}) ---", flush=True)
         evaluation.eval_circuit(direct_circuit, BLACKBOX, TASK, eval_root / "direct", level, ablation)
     else:
@@ -239,12 +240,14 @@ def main(output_dir, mechanisms=None, steering=None, data=None):
                                   contract_ok, f"generalization {pair}")
     else:
         print(f"[warn] no {method_file}; skipping rerun and generalization")
-    for target in sorted(p for p in Path(steering).iterdir() if p.is_dir()) if steering else []:
+    for target in sorted(p for p in Path(steering).iterdir() if p.is_dir() and p.name in {"steer_to_first_option", "steer_to_last_option", "steer_to_symbol"}) if steering else []:
         steer_dir = run / f"steering_steer={target.name}"
-        shutil.copytree(target, steer_dir / "mechanisms")
+        copy_submission_tree(target, steer_dir / "mechanisms")
         (steer_dir / "configs.json").write_text(json.dumps({"task": TASK, "steering_target": target.name,
                                                             "blackbox": BLACKBOX}, indent=2))
         print(f"--- 4/4 steering ({steer_dir.name}) ---", flush=True)
+        if any(not (steer_dir / "mechanisms" / name).is_file() for name in ("selected_components.json", "steering_values.pt", "steering_results.json")):
+            continue
         evaluation.module("src.mi.circuit.eval.run_steering", f"--output_dir={steer_dir}",
                           f"--n_test={STEERING['n_test']}", f"--n_off_task={STEERING['n_off_task']}",
                           f"--n_tokens={STEERING['n_tokens']}", f"--out_file={steer_dir / 'eval' / 'eval_results.json'}",
@@ -257,17 +260,24 @@ def main(output_dir, mechanisms=None, steering=None, data=None):
                      f"at or above the reference")
     except Exception as exc:
         reference = f"no human reference to compare with ({exc})"
+    steering_results = steering_verdicts(run)
     report = {
         "instance": inst,
         "pa_scores": {cid: v["verdict"] for cid, v in pa.items()},
         "pa_reasons": {cid: v["reason"] for cid, v in pa.items()},
         "reference": {"method": REFERENCE_METHOD, "predictive_accuracy": reference},
-        "steering": steering_verdicts(run),
+        "steering": steering_results,
+        "machine_verdicts": {"insights": steering_results},
         "evaluation": {str(p.relative_to(run)): json.loads(p.read_text())
                        for p in sorted(run.rglob("*.json"))
                        if re.search(r"_abs-(True|False)\.json$", p.name) or p.name == "eval_results.json"},
         "judge_stage": judge_stage(mech_dir),
         "failures": evaluation.failures,
+        "status": "failed" if evaluation.failures else "complete",
+        "submission_valid": contract_ok and not evaluation.submission_failures and not list(run.rglob("contract_failure.json")),
+        "submission_failures": evaluation.submission_failures,
+        "missing_deliverables": missing,
+        "contract_error": contract_error,
     }
     (out / "results.json").write_text(json.dumps(report, indent=2))
     print(json.dumps({"pa_scores": report["pa_scores"], "steering": report["steering"],

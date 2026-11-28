@@ -32,12 +32,6 @@ scientific_constraints:
   - id: SC7
     criterion: A location answers a given scene the same way throughout one recording.
     source: A general assumption about human cortical physiology is that the response properties of a location stay the same within a single recording.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and the evidence behind it, while the .py file defines PROPERTIES, COEFFS, predict_response and fit_coeffs, and applies one deterministic computation to every cortical location using that location's own recordings, with at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

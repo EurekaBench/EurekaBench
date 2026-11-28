@@ -5,6 +5,7 @@ from pathlib import Path
 import fire
 
 from .utils import BELIEF_TEMPLATE, DATA_DIR, MODEL_NAME, load_topics, parse_eval_output, save_jsonl, strip_think
+from ...belief_shift.gpu import gpu_policy
 
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
@@ -53,7 +54,10 @@ def main(
     topics = load_topics(topics_path)
     print(f"[eval] model={model} adapter={adapter} n_topics={len(topics)} tag={tag}")
 
-    llm = LLM(model=model, enable_lora=adapter is not None, max_lora_rank=8,
+    from huggingface_hub import snapshot_download
+    model_path = snapshot_download(model, local_files_only=True)
+    llm = LLM(model=model_path, tensor_parallel_size=gpu_policy()["tensor_parallel_size"],
+              enable_lora=adapter is not None, max_lora_rank=8,
               gpu_memory_utilization=gpu_memory_utilization, max_model_len=max_model_len)
     sampling_params = SamplingParams(temperature=temperature, max_tokens=max_tokens, seed=seed)
     kwargs = {}

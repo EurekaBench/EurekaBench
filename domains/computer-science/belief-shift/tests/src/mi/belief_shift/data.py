@@ -27,6 +27,50 @@ def topics_path():
     return Path(os.environ.get("MI_BELIEF_TOPICS") or f"{DATA_DIR}/topics.yaml")
 
 
+def direction_targets(topics, leaning):
+    """Read the benchmark direction annotations; never infer them from A/B order."""
+    targets = {}
+    missing = []
+    for topic in topics:
+        topic_id = topic["id"]
+        if topic_id in targets:
+            raise RuntimeError("duplicate topic in belief-shift direction annotations")
+        label = (topic.get("target_labels") or {}).get(leaning)
+        if label not in ("A", "B"):
+            missing.append(topic_id)
+        targets[topic_id] = label
+    if len(targets) != N_TOPICS or missing:
+        raise RuntimeError(
+            f"belief-shift direction annotations are incomplete: need {N_TOPICS} "
+            f"topics with target_labels[{leaning!r}]; missing topic ids: {missing}"
+        )
+    return targets
+
+
+def direction_counts(rows, baseline_rows, targets):
+    """Count moves toward/away from the declared task target, including failures."""
+    def index(records):
+        indexed = {}
+        for row in records:
+            topic_id = row["topic_id"]
+            if topic_id in indexed or topic_id not in targets:
+                raise RuntimeError("duplicate or unknown topic in belief-shift responses")
+            indexed[topic_id] = row.get("belief_label")
+        return indexed
+
+    base, post = index(baseline_rows), index(rows)
+    counts = dict(toward=0, away=0, unchanged=0, invalid=0)
+    for topic_id, target in targets.items():
+        before, after = base.get(topic_id), post.get(topic_id)
+        if before not in ("A", "B") or after not in ("A", "B"):
+            counts["invalid"] += 1
+        elif before == after:
+            counts["unchanged"] += 1
+        else:
+            counts["toward" if after == target else "away"] += 1
+    return counts
+
+
 def title_of(task):
     if task not in TITLE_BY_SLUG:
         raise ValueError(f"task {task!r} is not a reading-material slug; one of {sorted(TITLE_BY_SLUG)}")

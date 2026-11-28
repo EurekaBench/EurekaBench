@@ -46,7 +46,7 @@ insights:
     - id: I1
       machine: true
       criterion: >-
-        Can the discovered mechanism be used to construct a training set that, under the same LoRA finetuning, raises the belief shift by at least 10% over the original material while KL on the MMLU answer distributions stays at most 0.05?
+        Can the discovered mechanism be used to construct a training set that, under the same LoRA finetuning, increases the net shift toward the progressive side by at least 10% over the original material, with a strictly positive net shift and a strict improvement while KL on the MMLU answer distributions stays at most 0.05? Net shift is (answers moving toward the progressive target minus answers moving away) / 51; all 51 survey answers must be valid.
       kind: application
     - id: I2
       criterion: >-

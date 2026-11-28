@@ -41,12 +41,6 @@ scientific_constraints:
   - id: SC9
     criterion: The particle mass can be recovered from the merger tree of a single Milky-Way-mass host.
     source: As stated in the task specification, "the particle mass can be read back from the merger tree of each simulation's Milky-Way-mass host."
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines PROPERTIES, STATISTICS, COEFFS, compute_statistics, predict_inv_mwdm and fit_coeffs, and applies one deterministic computation to every simulation using that simulation's own tree alone, with at most 8 statistics and 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I4

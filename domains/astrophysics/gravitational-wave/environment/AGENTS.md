@@ -47,3 +47,5 @@ Every command takes `--suite IllustrisTNG` and `--set_type` one of `1P`, `CV`, `
 - **Snapshot numbering**: snapshots are numbered 000-090 from early times to today; `90` is z=0. These sets store 34 of the 91 snapshot numbers; from snapshot 44 (z=2) to 90 (z=0) every even number is stored. A missing combination returns an error.
 
 These six commands are the only provided interface. No analysis, statistics, or comparison helpers are provided.
+
+General web search is available through your agent's web tool with source literature filtered. Obtain archive files through the six CLI commands above. The executable numerical API and limits are in `/workspace/mechanism_api.json`.

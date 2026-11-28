@@ -2,6 +2,8 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
@@ -20,11 +22,38 @@ blocked_hosts = [
     "discovery.ucl.ac.uk", "discovery-pp.ucl.ac.uk", "oar.princeton.edu", "biophysics.princeton.edu",
     "molbio.princeton.edu", "microhub.mdibl.org", "hearingbrain.org", "cognitivescience.univie.ac.at",
     "rcastoragev2.blob.core.windows.net", "themoonlight.io", "doaj.org", "par.nsf.gov", "scholarhub.vn",
+    "alphaxiv.org",
+    "ar5iv.labs.arxiv.org",
+    "ar5iv.org",
+    "web3.arxiv.org",
+    "emergentmind.com",
+    "paperswithcode.com",
+    "huggingface.co",
+    "hf.co",
+    "eurekabench.github.io",
+    "archive.org",
+    "archive.today",
+    "archive.is",
+    "archive.ph",
+    "archive.vn",
+    "archive.li",
+    "archive.md",
+    "archive.fo",
+    "arxiv-vanity.com",
+    "papers.cool",
+    "arxiver.net",
 ]
 task_vocabulary = ["c302", "OpenWorm", "command sequence"]
 
 [metadata.simulator]
-name = "c302"
+name = "c302-network"
+
+[metadata.judge]
+evaluation = "host"
+list_all_criteria = false
+code_in_insights = true
+gpu_phases = ["si"]
+timeout_sec = 7200
 
 [[metadata.source_literature]]
 titles = ["Global Brain Dynamics Embed the Motor Command Sequence of Caenorhabditis elegans"]
@@ -66,11 +95,24 @@ years = [2018]
 venues = ["Philosophical Transactions", "Phil Trans", "Royal Society B", "rstb"]
 ids = ["10.1098/rstb.2017.0379", "rstb.2017.0379", "20170379", "PMC6158223", "10056647"]
 
+[[metadata.source_literature]]
+titles = ["EurekaBench: Measuring Agentic Ability to Discover New Scientific Insights"]
+phrases = ["EurekaBench", "Eureka Bench"]
+authors = ["Geng", "Wu", "Chen", "Kim", "Janssen", "Wang", "Kalita", "Gao", "Ho", "Nelson", "Isayev", "Villaescusa-Navarro", "Lai", "Chen", "Neubig"]
+years = [2026]
+venues = ["arXiv"]
+ids = ["2610.00492", "2602.00785", "10.48550/arXiv.2610.00492", "EurekaBench/EurekaBench", "eurekabench.github.io"]
+
+[metadata.dataset]
+source_commit = "58956ee98483b6b781f68e1754c37d06bc7bed19"
+heldout_sha256 = "9ed3d6cfce2b650b84c0cc4f78722aa89600fb7181edade7bc18681c88ba736e"
+manifest_sha256 = "f26cbbfa62f36b31f3d48e15dcd4af6c6820dd71964981e2cdba5c42a6beee7e"
+
 [agent]
 timeout_sec = 14400
 
 [verifier]
-timeout_sec = 172800
+timeout_sec = 43200
 environment_mode = "separate"
 
 [environment]

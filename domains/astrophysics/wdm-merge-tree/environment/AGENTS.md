@@ -37,3 +37,4 @@ Files are downloaded from the archive on first access and cached under `/workspa
 - **Snapshot numbering**: outputs are numbered 000-090 from early times to today; `90` is z = 0.
 
 These four commands are the only provided interface. No analysis, statistics, or comparison helpers are provided.
+The authoritative archive cache and access record are private to this trial. Returned file paths name published workspace copies. Simulation names are box_<number>; arbitrary paths are rejected.

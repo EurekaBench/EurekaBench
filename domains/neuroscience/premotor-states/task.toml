@@ -2,6 +2,9 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
+observation_condition = "no_observations"
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
@@ -20,12 +23,16 @@ blocked_hosts = [
     "scholar.google.com", "scholar.archive.org", "researchgate.net", "www.researchgate.net", "sci-hub.st",
     "sci-hub.ru", "royalsocietypublishing.org", "x-mol.com", "www.x-mol.com", "sciety.org", "labs.sciety.org",
     "discovery.ucl.ac.uk", "discovery-pp.ucl.ac.uk", "oar.princeton.edu", "biophysics.princeton.edu",
+    "web.archive.org", "archive.org", "archive.ph", "archive.is", "archive.today",
+    "ar5iv.labs.arxiv.org", "ar5iv.org", "arxiv-vanity.com", "arxiv-sanity.com", "papers.cool", "r.jina.ai", "jina.ai",
     "molbio.princeton.edu", "microhub.mdibl.org", "hearingbrain.org", "cognitivescience.univie.ac.at",
     "rcastoragev2.blob.core.windows.net", "themoonlight.io", "doaj.org", "par.nsf.gov", "scholarhub.vn",
 ]
 task_vocabulary = ["c302", "OpenWorm"]
 
 [metadata.simulator]
+source = "neuroscience/simulators/c302"
+args = {readout = "none"}
 name = "c302"
 
 [[metadata.source_literature]]
@@ -59,6 +66,12 @@ authors = ["Gleeson", "Lung", "Grosu", "Hasani", "Larson"]
 years = [2018]
 venues = ["Philosophical Transactions", "Phil Trans", "Royal Society B", "rstb"]
 ids = ["10.1098/rstb.2017.0379", "rstb.2017.0379", "20170379", "PMC6158223", "10056647"]
+
+[metadata.judge]
+evaluation = "host"
+list_all_criteria = false
+code_in_insights = true
+timeout_sec = 7200
 
 [agent]
 timeout_sec = 14400

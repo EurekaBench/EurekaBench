@@ -1,18 +1,31 @@
-import ast
 import hashlib
-import importlib.util
 import json
-import multiprocessing
 import os
 import sys
 import time
-import traceback
+import tempfile
 from pathlib import Path
 
-import fire
 import numpy as np
 
-PROBLEM = "arc_tokamak"
+PROBLEM = "arc-tokamak"
+REQUIRED_FILES = ("mechanism.md", "mechanism.py", "experiment.log")
+MAX_BYTES = 1024 ** 3
+
+
+def submission_errors(folder):
+    """Check required deliverables and the total submission size."""
+    folder = Path(folder)
+    if folder.is_symlink():
+        return ["submission directory is a symbolic link"]
+    errors = [f"missing or empty {name}" for name in REQUIRED_FILES
+              if not (folder / name).is_file() or (folder / name).stat().st_size == 0]
+    files = list(folder.rglob("*")) if folder.is_dir() else []
+    if any(p.is_symlink() for p in files):
+        errors.append("submission contains symbolic links")
+    if sum(p.stat().st_size for p in files if p.is_file() and not p.is_symlink()) > MAX_BYTES:
+        errors.append("submission exceeds 1 GiB")
+    return errors
 
 ARC = dict(
     R_major=4.62,
@@ -360,136 +373,113 @@ def load_test_set(out_dir=None):
             props[int(parts[1])][parts[2]][parts[3]] = archive[key]
     return manifest, props, truth
 
-protocol = sys.modules[__name__]
+# Submission code is never imported into this trusted scorer. Only these trusted
+# protocol modules are imported; the worker is launched in an independent image.
+sys.path.insert(0, str(PACKAGE_ROOT))
+from mechanism_contract import validate_source, ContractError
+from mechanism_sandbox import Sandbox, ContractFailure, SandboxInfrastructureError
 
-
-PROBLEM = protocol.PROBLEM
-
-REQUIRED_MEMBERS = ("PROPERTIES", "COEFFS", "predict_profiles", "fit_coeffs")
-TRANSPORT_MEMBER = "transport_coefficients"
 MAX_COEFFS = 10
-ALLOWED_IMPORTS = ("numpy", "scipy")
-STATED_PREDICT_S = 120.0
-STATED_TRANSPORT_S = 120.0
-STATED_FIT_S = 600.0
-PREDICT_TIMEOUT = 7200.0
-FIT_TIMEOUT = 7200.0
-HEARTBEAT = 15.0
+STATED_PREDICT_S = 7200.0
+STATED_TRANSPORT_S = 7200.0
+STATED_FIT_S = 7200.0
+PREDICT_TIMEOUT = STATED_PREDICT_S
+FIT_TIMEOUT = STATED_FIT_S
+IMPORT_TIMEOUT = 7200.0
 CHANNELS = ("T_i", "T_e", "n_e")
 
 
-def call_with_timeout(fn, timeout, *args):
-    ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
+def json_value(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {k: json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_value(v) for v in value]
+    return value
 
-    def run():
-        try:
-            send.send((True, fn(*args)))
-        except BaseException as exc:
-            send.send((False, f"{type(exc).__name__}: {exc}"))
-        finally:
-            send.close()
 
-    worker = ctx.Process(target=run, daemon=True)
-    worker.start()
-    send.close()
-    name = getattr(fn, "__name__", str(fn))
-    start, ready = time.time(), False
-    while time.time() - start < timeout:
-        ready = receive.poll(min(HEARTBEAT, timeout - (time.time() - start)))
-        if ready:
-            break
-        print(f"[eval]   ... {name} still running, {time.time() - start:.0f}s of "
-              f"{timeout:.0f}s", flush=True)
-    if not ready:
-        worker.terminate()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-            worker.join(5)
-        receive.close()
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
+def project_properties(props, paths):
+    """An allowlist, not an informational declaration: send only selected leaves."""
+    result = []
+    for original in props:
+        projected = {"config": {}, "reported": {}, "transport": {}}
+        for path in paths:
+            parts = path.split("/")
+            source, target = original, projected
+            for part in parts[:-1]:
+                if not isinstance(source, dict) or part not in source:
+                    raise ContractFailure(f"PROPERTIES path does not exist: {path}")
+                source = source[part]
+                target = target.setdefault(part, {})
+            if not isinstance(source, dict) or parts[-1] not in source:
+                raise ContractFailure(f"PROPERTIES path does not exist: {path}")
+            value = source[parts[-1]]
+            if isinstance(value, dict):
+                raise ContractFailure(f"PROPERTIES must identify leaves, not entire sections: {path}")
+            target[parts[-1]] = json_value(value)
+        result.append(projected)
+    return result
+
+
+class Mechanism:
+    """A data-only handle. No callable, module, or Python object crosses the boundary."""
+    def __init__(self, path, metadata, sandbox, snapshot=None):
+        self.path, self.sandbox = Path(path), sandbox
+        self._snapshot = snapshot
+        self.PROPERTIES = metadata["properties"]
+        self.COEFFS = metadata["coeffs"]
+
+    def invoke(self, operation, props, coeffs, profiles=None):
+        request = {"operation": operation, "props": project_properties(props, self.PROPERTIES),
+                   "coeffs": json_value(coeffs)}
+        if profiles is not None:
+            request["profiles"] = json_value(profiles)
+        timeout = FIT_TIMEOUT if operation == "fit" else PREDICT_TIMEOUT
+        return self.sandbox.invoke(self.path, request, timeout)
+
+    def close(self):
+        if self._snapshot is not None:
+            self._snapshot.cleanup()
+            self._snapshot = None
+
+
+def load_mechanism(path, sandbox=None):
+    """Static validation is safe in the parent; every execution is sandboxed."""
+    snapshot = None
     try:
-        ok, payload = receive.recv()
-    except EOFError:
-        worker.join(5)
-        raise RuntimeError(f"{name} died without returning a result "
-                           f"(exit code {worker.exitcode})")
-    finally:
-        receive.close()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-    if not ok:
-        raise RuntimeError(f"{name} raised {payload}")
-    return payload
-
-
-def timed(label, settings, fn, timeout, *args):
-    print(f"[eval] {label}: {settings} settings, budget {timeout:.0f}s ...", flush=True)
-    start = time.time()
-    try:
-        out = call_with_timeout(fn, timeout, *args)
-    except Exception as exc:
-        print(f"[eval] {label}: {type(exc).__name__} after {time.time() - start:.1f}s",
-              flush=True)
+        path = Path(path)
+        if path.stat().st_size > 1024 * 1024:
+            raise ContractError("mechanism.py exceeds 1 MiB source limit")
+        # Lock the exact validated source for all subsequent calls.
+        from mechanism_sandbox import _read_regular
+        source = _read_regular(path, 1024 * 1024)
+        metadata = validate_source(source.decode("utf-8"))
+        snapshot = tempfile.TemporaryDirectory(prefix="arc-submission-")
+        path = Path(snapshot.name) / "mechanism.py"
+        path.write_bytes(source)
+        if sandbox is not None:
+            observed = sandbox.invoke(path, {"operation": "validate"}, IMPORT_TIMEOUT)
+            if observed != metadata:
+                raise ContractError("import changed the literal interface declarations")
+        return Mechanism(path, metadata, sandbox, snapshot), [], []
+    except (ContractError, ContractFailure, UnicodeError, OSError, ValueError) as exc:
+        if snapshot is not None:
+            snapshot.cleanup()
+        return None, [str(exc)], []
+    except BaseException:
+        if snapshot is not None:
+            snapshot.cleanup()
         raise
-    print(f"[eval] {label}: done in {time.time() - start:.1f}s", flush=True)
-    return out
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        test = node.test
-        guard = (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                 and test.left.id == "__name__")
-        if not guard:
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
-
-
-def load_mechanism(path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in REQUIRED_MEMBERS:
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if not hasattr(module, TRANSPORT_MEMBER):
-        problems.append(f"missing {TRANSPORT_MEMBER}; PA8 to PA10 score 0")
-    if hasattr(module, "COEFFS"):
-        try:
-            n_coeffs = len(list(module.COEFFS))
-        except TypeError:
-            n_coeffs = None
-            problems.append("COEFFS is not a sequence")
-        if n_coeffs is not None and n_coeffs > MAX_COEFFS:
-            problems.append(f"COEFFS has {n_coeffs} entries, limit {MAX_COEFFS}")
-    scan = ImportScan()
-    with open(path) as f:
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy: {bad}")
-    return module, blocking, problems
 
 
 def read_test_set(seed):
-    if not (protocol.TEST_SET_FILE.is_file() and protocol.TEST_SET_MANIFEST.is_file()):
-        raise RuntimeError(f"no test set at {protocol.TEST_SET_FILE}")
-    manifest, props, truth = protocol.load_test_set()
-    want = protocol.fingerprint(seed)
+    if not (TEST_SET_FILE.is_file() and TEST_SET_MANIFEST.is_file()):
+        raise RuntimeError(f"no test set at {TEST_SET_FILE}")
+    manifest, props, truth = load_test_set()
+    want = fingerprint(seed)
     if manifest.get("fingerprint") != want:
         raise RuntimeError(
             f"the test set on disk was built for configuration "
@@ -505,8 +495,7 @@ def truth_stack(truth):
 
 def predict(mech, props, coeffs, label="predict_profiles"):
     start = time.time()
-    raw = timed(label, len(props), mech.predict_profiles, PREDICT_TIMEOUT, props,
-                list(coeffs))
+    raw = mech.invoke("predict", props, list(coeffs))
     pred = np.asarray(raw, dtype=np.float64)
     want = (len(props), len(CHANNELS), len(props[0]["reported"]["rho_norm"]))
     if pred.shape != want:
@@ -519,10 +508,9 @@ def predict(mech, props, coeffs, label="predict_profiles"):
 
 def predict_transport(mech, props, coeffs, profiles, label="transport_coefficients"):
     start = time.time()
-    raw = timed(label, len(props), mech.transport_coefficients, PREDICT_TIMEOUT, props,
-                list(coeffs), np.asarray(profiles, dtype=np.float64))
+    raw = mech.invoke("transport", props, list(coeffs), profiles)
     out = np.asarray(raw, dtype=np.float64)
-    want = (len(props), len(protocol.COEFFICIENTS),
+    want = (len(props), len(COEFFICIENTS),
             len(props[0]["reported"]["rho_face_norm"]))
     if out.shape != want:
         raise RuntimeError(f"transport_coefficients returned shape {out.shape}, the "
@@ -540,60 +528,79 @@ def transport_signs(mech, coeffs, props, profiles):
         seconds.append(took)
         return out, given
 
-    signs, _ = protocol.sensitivity_signs(read, profiles,
+    signs, _ = sensitivity_signs(read, profiles,
                                           props[0]["reported"]["rho_norm"])
     return signs, max(seconds)
 
 
 def score_submitted(mech, coeffs, props, truth, specs):
-    fit_sel, score_sel = protocol.fit_split(specs)
-    fit_props, fit_truth, fit_specs = protocol.subset(props, truth, specs, fit_sel)
-    score_props, score_truth, score_specs = protocol.subset(props, truth, specs,
+    fit_sel, score_sel = fit_split(specs)
+    fit_props, fit_truth, fit_specs = subset(props, truth, specs, fit_sel)
+    score_props, score_truth, score_specs = subset(props, truth, specs,
                                                             score_sel)
     start = time.time()
-    fitted = [float(c) for c in timed(
-        "fit_coeffs", len(fit_props), mech.fit_coeffs, FIT_TIMEOUT,
-        fit_props, truth_stack(fit_truth), list(coeffs))]
+    fitted = [float(c) for c in mech.invoke(
+        "fit", fit_props, list(coeffs), truth_stack(fit_truth))]
+    if len(fitted) != len(coeffs) or not np.all(np.isfinite(fitted)):
+        raise ValueError("fit_coeffs must return the same number of finite constants")
     fit_seconds = time.time() - start
+    repeated_started = time.time()
+    repeated_fit = mech.invoke("fit", fit_props, list(coeffs), truth_stack(fit_truth))
+    if not np.array_equal(fitted, repeated_fit):
+        raise ContractFailure("fit_coeffs must return deterministic coefficients in a fresh sandbox")
+    repeated_fit_seconds = time.time() - repeated_started
     pred, seconds = predict(mech, score_props, fitted)
-    block = protocol.measure(pred, truth_stack(score_truth), score_truth, score_specs)
-    signs = None
-    try:
-        signs, transport_seconds = transport_signs(mech, fitted, score_props,
-                                                   truth_stack(score_truth))
-        block["transport_seconds_per_call"] = round(transport_seconds, 2)
-        block["transport_within_stated_limit"] = bool(
-            transport_seconds <= STATED_TRANSPORT_S)
-    except Exception as exc:
-        block["transport_error"] = f"{type(exc).__name__}: {exc}"
-        print(f"[eval] transport_coefficients could not be read "
-              f"({block['transport_error']}); the sign criteria score 0")
-    block.update(protocol.sign_scores(signs, score_truth))
-    block["fit_seconds"] = round(fit_seconds, 2)
-    block["fit_within_stated_limit"] = bool(fit_seconds <= STATED_FIT_S)
-    block["predict_seconds"] = round(seconds, 2)
-    block["predict_within_stated_limit"] = bool(seconds <= STATED_PREDICT_S)
+    block = measure(pred, truth_stack(score_truth), score_truth, score_specs)
+    signs, transport_seconds = transport_signs(mech, fitted, score_props,
+                                               truth_stack(score_truth))
+    block["transport_roundtrip_seconds_per_call"] = round(transport_seconds, 2)
+    block.update(sign_scores(signs, score_truth))
+    block["fit_roundtrip_seconds"] = round(fit_seconds, 2)
+    block["fit_repeat_roundtrip_seconds"] = round(repeated_fit_seconds, 2)
+    block["predict_roundtrip_seconds"] = round(seconds, 2)
+    block["execution_deadline_seconds"] = {"import": IMPORT_TIMEOUT,
+                                           "predict": PREDICT_TIMEOUT,
+                                           "transport": PREDICT_TIMEOUT, "fit": FIT_TIMEOUT}
+    block["execution_deadlines_enforced"] = True
     block["n_coeffs"] = len(coeffs)
     block["refit_coeffs"] = [round(c, 8) for c in fitted]
     block["n_fit_settings"] = len(fit_props)
     block["n_scored_settings"] = len(score_props)
-    return block
+    return block, fitted
 
 
-def independence_check(mech, coeffs, props, truth, specs, row=0):
-    fit_sel, score_sel = protocol.fit_split(specs)
-    score_props, _, _ = protocol.subset(props, truth, specs, score_sel)
-    whole, _ = predict(mech, score_props, coeffs, "predict_profiles (batch)")
-    alone, _ = predict(mech, score_props[row:row + 1], coeffs,
-                       "predict_profiles (one setting)")
-    return bool(np.allclose(whole[row], alone[0]))
+def independence_check(mech, coeffs, props, truth, specs):
+    _, score_sel = fit_split(specs)
+    score_props, score_truth, _ = subset(props, truth, specs, score_sel)
+    whole, _ = predict(mech, score_props, coeffs, "batch")
+    repeated, _ = predict(mech, score_props, coeffs, "determinism")
+    reverse, _ = predict(mech, score_props[::-1], coeffs, "permutation")
+    if not np.array_equal(whole, repeated) or not np.allclose(whole, reverse[::-1]):
+        return False
+    # Every setting must give the same answer alone. Each call has fresh state.
+    for row, setting in enumerate(score_props):
+        alone, _ = predict(mech, [setting], coeffs, "one setting")
+        if not np.allclose(whole[row], alone[0]):
+            return False
+    profiles = truth_stack(score_truth)
+    transport, _ = predict_transport(mech, score_props, coeffs, profiles)
+    repeated_transport, _ = predict_transport(mech, score_props, coeffs, profiles)
+    reversed_transport, _ = predict_transport(mech, score_props[::-1], coeffs, profiles[::-1])
+    if (not np.array_equal(transport, repeated_transport)
+            or not np.allclose(transport, reversed_transport[::-1])):
+        return False
+    for row, setting in enumerate(score_props):
+        single, _ = predict_transport(mech, [setting], coeffs, profiles[row:row + 1])
+        if not np.allclose(transport[row], single[0]):
+            return False
+    return True
 
 
 def write_report(output, report, started):
     scores = report.get("pa_scores") or {}
     report["predictive_accuracy"] = (round(sum(scores.values()) / len(scores), 4)
                                      if scores else 0.0)
-    report["predictive_accuracy_total"] = len(protocol.PA_IDS)
+    report["predictive_accuracy_total"] = len(PA_IDS)
     report["wall_clock_seconds"] = round(time.time() - started, 1)
     path = str(output)
     Path(output).parent.mkdir(parents=True, exist_ok=True)
@@ -610,7 +617,7 @@ def write_report(output, report, started):
         return f"{value:>13.4f}" if isinstance(value, (int, float)) else f"{'-':>13}"
 
     print(f"  {'':34}{'measured':>13}{'score':>13}")
-    for pid, key in protocol.PA_MEASURES:
+    for pid, key in PA_MEASURES:
         print(f"  {pid + ' ' + key:34}{cell(sub.get(key))}{cell(scores.get(pid))}")
     print(f"  {'predictive accuracy':34}{'':>13}{cell(report['predictive_accuracy'])}")
     print()
@@ -620,54 +627,89 @@ def write_report(output, report, started):
     print("=" * 72)
 
 
-def main(mechanism, output, seed=0, predict_timeout=None, fit_timeout=None):
+def main(mechanism, output, image=None, seed=0, predict_timeout=None, fit_timeout=None):
     global PREDICT_TIMEOUT, FIT_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
+    PREDICT_TIMEOUT = bounded_timeout(predict_timeout, STATED_PREDICT_S)
+    FIT_TIMEOUT = bounded_timeout(fit_timeout, STATED_FIT_S)
     print(f"[eval] budgets: predict {PREDICT_TIMEOUT:.0f}s, fit {FIT_TIMEOUT:.0f}s", flush=True)
     started = time.time()
     mech_path = str(mechanism)
-    report = {"problem": PROBLEM, "seed": seed,
-              "pa_scores": {pid: 0.0 for pid in protocol.PA_IDS}, "problems": []}
-    if not os.path.isfile(mech_path):
-        report["error"] = f"{mech_path} does not exist"
+    report = {"problem": PROBLEM, "seed": seed, "submission_valid": False,
+              "pa_scores": {pid: 0.0 for pid in PA_IDS}, "problems": [],
+              "failures": submission_errors(Path(mech_path).parent)}
+    if report["failures"]:
+        report["error"] = "; ".join(report["failures"])
         write_report(output, report, started)
         return
 
-    manifest, props, truth, specs = read_test_set(seed)
-    report["test_set"] = {k: v for k, v in manifest.items() if k != "specs"}
-
-    try:
-        mech, blocking, problems = load_mechanism(mech_path)
-    except Exception:
-        mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
+    # Fail closed if the isolation backend is unavailable; never use host Python
+    # as a fallback. The image is supplied by the authenticated verifier bridge.
+    sandbox = Sandbox(image=Path(image)) if image else None
+    if sandbox is None:
+        raise SandboxInfrastructureError("ARC evaluation requires an explicit sandbox image")
+    mech, blocking, problems = load_mechanism(mech_path, sandbox)
     report["problems"] = problems
     if blocking:
         report["error"] = "; ".join(blocking)
+        report["failures"].extend(blocking)
         write_report(output, report, started)
         return
 
     try:
-        coeffs = [float(c) for c in mech.COEFFS]
-    except (TypeError, ValueError) as exc:
-        report["error"] = f"COEFFS is not a sequence of numbers: {exc}"
-        write_report(output, report, started)
-        return
-    try:
-        report["submitted"] = score_submitted(mech, coeffs, props, truth, specs)
-    except Exception as exc:
-        report["submitted"] = {"error": f"{type(exc).__name__}: {exc}"}
-    try:
-        report["setting_independent"] = independence_check(mech, coeffs, props, truth,
-                                                           specs)
-    except Exception as exc:
-        report["setting_independent"] = {"error": f"{type(exc).__name__}: {exc}"}
+        coeffs = list(mech.COEFFS)
+        manifest, props, truth, specs = read_test_set(seed)
+        report["test_set"] = {k: v for k, v in manifest.items() if k != "specs"}
+        report["execution_boundary"] = "fresh_apptainer_no_network_data_only_json"
+        try:
+            report["submitted"], fitted = score_submitted(mech, coeffs, props, truth, specs)
+        except SandboxInfrastructureError:
+            raise
+        except Exception as exc:
+            report["submitted"] = {"error": f"{type(exc).__name__}: {exc}"}
+            report["failures"].append(report["submitted"]["error"])
+        if report["failures"]:
+            # No independence experiment ran: an earlier error is not evidence of
+            # batch dependence. Preserve that distinction for subsequent reviewers.
+            report["setting_independent"] = None
+            report["independence_check_status"] = "skipped_due_to_prior_failure"
+        else:
+            try:
+                report["setting_independent"] = independence_check(mech, fitted, props, truth, specs)
+                report["independence_check_status"] = "passed" if report["setting_independent"] else "failed"
+                if not report["setting_independent"]:
+                    report["failures"].append("profile and transport predictions must be deterministic and independent of other batch settings")
+            except SandboxInfrastructureError:
+                raise
+            except Exception as exc:
+                report["setting_independent"] = None
+                report["independence_check_status"] = "error"
+                report["failures"].append(f"independence check could not complete: {type(exc).__name__}: {exc}")
 
-    report["pa_scores"] = protocol.pa_scores(report["submitted"])
-    write_report(output, report, started)
+        report["submission_valid"] = not report["failures"]
+        report["evaluation_complete"] = report["submission_valid"]
+        report["evaluation_stage"] = "predictive_evaluation"
+        if report["submission_valid"]:
+            report["pa_scores"] = pa_scores(report["submitted"])
+        write_report(output, report, started)
+
+    finally:
+        mech.close()
+
+
+def bounded_timeout(value, maximum):
+    value = maximum if value is None else float(value)
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("evaluation timeout must be positive and finite")
+    return max(7200.0, value)
 
 
 if __name__ == "__main__":
-    fire.Fire(main)
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mechanism", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--predict-timeout", type=float)
+    parser.add_argument("--fit-timeout", type=float)
+    main(**vars(parser.parse_args()))

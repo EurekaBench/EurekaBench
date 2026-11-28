@@ -1,21 +1,16 @@
-import ast
 import hashlib
 import importlib.util
 import json
-import multiprocessing
 import sys
 import time
-import traceback
 from pathlib import Path
 
-import fire
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
 TEST_SET_FILE = HERE / "test_set" / "heldout.npz"
 TEST_SET_MANIFEST = HERE / "test_set" / "manifest.json"
-REFERENCE_REPORT = HERE / "reference_mechanism" / "reference_check.json"
-PROBLEM = "neural_dynamics"
+PROBLEM = "neural-dynamics"
 
 STATE_CELLS = {"forward": ["AVBL", "AVBR", "PVCL", "PVCR"],
                "backward": ["AVAL", "AVAR", "AVDL", "AVDR"],
@@ -47,14 +42,24 @@ RANGES = {"standard": {"state_pa": (9.0, 16.0), "rhythm_pa": (1.0, 4.0),
                    "epoch_ms": (500.0, 2000.0)}}
 PER_NEURON_R2_FLOOR = 0.0
 SIGN_RELATIVE_FLOOR = 0.10
-PA_IDS = [f"PA{i}" for i in range(1, 9)]
+PA_IDS = ["PA1", "PA2", "PA3", "PA5", "PA6", "PA7", "PA8"]
 
 REQUIRED_MEMBERS = ("PROPERTIES", "COEFFS", "predict_activity", "fit_coeffs")
 MAX_COEFFS = 10
 ALLOWED_IMPORTS = ("numpy", "scipy")
 PREDICT_TIMEOUT = 7200.0
 FIT_TIMEOUT = 7200.0
-HEARTBEAT = 15.0
+IMPORT_TIMEOUT = 7200.0
+MAX_PREDICT_CALLS = 54  # six coefficient/input combinations, at most nine calls each
+MAX_FIT_CALLS = 10      # five fits, each independently repeated once
+JUDGE_PHASES = 4
+JUDGE_PHASE_SECONDS = 7200
+VERIFIER_BUDGET_SECONDS = 12 * 3600
+
+def maximum_verifier_seconds():
+    return (IMPORT_TIMEOUT + MAX_PREDICT_CALLS * PREDICT_TIMEOUT
+            + MAX_FIT_CALLS * FIT_TIMEOUT + JUDGE_PHASES * JUDGE_PHASE_SECONDS)
+
 NO_BASELINES = {"r2_state_only": None, "r2_state_independent": None}
 
 
@@ -240,19 +245,6 @@ def withhold(props, ingredient):
     return reduced
 
 
-def make_baselines(mech, coeffs, props, truth, specs, t, predict=None, fit=None):
-    run = predict or mech.predict_activity
-    tune = fit or mech.fit_coeffs
-    out = {}
-    for name, ingredient in (("state_only", "rhythm"), ("state_independent", "state")):
-        reduced = withhold(props, ingredient)
-        fitted = [float(c) for c in tune(reduced, truth, list(coeffs))]
-        pred = np.asarray(run(reduced, fitted), dtype=np.float64)
-        out[name] = pred
-        out[f"r2_{name}"] = pooled_r2(pred, truth)
-    return out
-
-
 def measure(pred, truth, props, specs, t, baselines, unseen_rows=None):
     r2 = pooled_r2(pred, truth)
     neuron = per_neuron_r2(pred, truth)
@@ -269,11 +261,11 @@ def measure(pred, truth, props, specs, t, baselines, unseen_rows=None):
         "fast_r2": fast_r2(pred, truth, t, props["period_ms"]),
         "beats_state_only": bool(have and r2 > b_rhythm),
         "beats_state_independent": bool(have and r2 > b_state),
-        "baselines": {"state_only": b_rhythm, "state_independent": b_state},
+        "input_ablations": {"state_only": b_rhythm, "state_independent": b_state},
         "margin_state_only": (r2 - b_rhythm) if have else None,
         "margin_state_independent": (r2 - b_state) if have else None,
     }
-    block["baselines_fast"] = {
+    block["input_ablations_fast"] = {
         name: (fast_r2(np.asarray(baselines[name], dtype=np.float64), truth, t,
                        props["period_ms"])
                if baselines.get(name) is not None else None)
@@ -297,17 +289,6 @@ def clip01(value):
     return float(min(1.0, max(0.0, float(value))))
 
 
-def reduced_run_score(value, references):
-    if value is None or not np.isfinite(value):
-        return 0.0
-    floor = 0.0
-    for other in references:
-        if other is None or not np.isfinite(other):
-            return 0.0
-        floor = max(floor, float(other))
-    if floor >= 1.0:
-        return 0.0
-    return clip01((float(value) - floor) / (1.0 - floor))
 
 
 def per_neuron_score(block):
@@ -336,25 +317,15 @@ def margin_over_reduced(block):
 def pa_scores(submitted, refit):
     sub = submitted or {}
     rer = refit or {}
-    base = sub.get("baselines") or {}
-    fast = sub.get("baselines_fast") or {}
-    refit_base = rer.get("baselines") or {}
     unseen = sub.get("unseen") or {}
     return {
-        "PA1": reduced_run_score(sub.get("pooled_r2"),
-                                 (base.get("state_only"),
-                                  base.get("state_independent"))),
+        "PA1": clip01(sub.get("pooled_r2")),
         "PA2": per_neuron_score(sub),
-        "PA3": reduced_run_score(sub.get("fast_r2"),
-                                 (fast.get("state_only"),
-                                  fast.get("state_independent"))),
-        "PA4": margin_over_reduced(sub),
+        "PA3": clip01(sub.get("fast_r2")),
         "PA5": correlation_score(sub.get("amplitude_r")),
         "PA6": sign_score(sub.get("sign_fraction")),
         "PA7": correlation_score(unseen.get("amplitude_r")),
-        "PA8": reduced_run_score(rer.get("pooled_r2"),
-                                 (refit_base.get("state_only"),
-                                  refit_base.get("state_independent"))),
+        "PA8": clip01(rer.get("pooled_r2")),
     }
 
 
@@ -366,277 +337,317 @@ def subset(props, sel):
     return out
 
 
-def call_with_timeout(fn, timeout, *args):
-    ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
 
-    def run():
-        try:
-            send.send((True, fn(*args)))
-        except BaseException as exc:
-            send.send((False, f"{type(exc).__name__}: {exc}"))
-        finally:
-            send.close()
-
-    worker = ctx.Process(target=run, daemon=True)
-    worker.start()
-    send.close()
-    name = getattr(fn, "__name__", str(fn))
-    start, ready = time.time(), False
-    while time.time() - start < timeout:
-        ready = receive.poll(min(HEARTBEAT, timeout - (time.time() - start)))
-        if ready:
-            break
-        print(f"[eval]   ... {name} still running, {time.time() - start:.0f}s of "
-              f"{timeout:.0f}s", flush=True)
-    if not ready:
-        worker.terminate()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-            worker.join(5)
-        receive.close()
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
-    try:
-        ok, payload = receive.recv()
-    except EOFError:
-        worker.join(5)
-        raise RuntimeError(f"{name} died without returning a result "
-                           f"(exit code {worker.exitcode})")
-    finally:
-        receive.close()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-    if not ok:
-        raise RuntimeError(f"{name} raised {payload}")
-    return payload
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        test = node.test
-        guard = (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                 and test.left.id == "__name__")
-        if not guard:
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
-
-
-def load_mechanism(path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", path)
+# Only these trusted protocol files are imported in the scorer. Submitted code
+# is executed exclusively by a fresh input-only container, never by import/fork.
+def _protocol(name):
+    spec = importlib.util.spec_from_file_location("neural_dynamics_" + name, HERE / (name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in REQUIRED_MEMBERS:
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "COEFFS") and len(list(module.COEFFS)) > MAX_COEFFS:
-        problems.append(f"COEFFS has {len(list(module.COEFFS))} entries, "
-                        f"limit {MAX_COEFFS}")
-    scan = ImportScan()
-    with open(path) as f:
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy: {bad}")
-    return module, blocking, problems
+    return module
+
+_contract = _protocol("mechanism_contract")
+_sandbox = _protocol("mechanism_sandbox")
+validate_source, ContractError = _contract.validate_source, _contract.ContractError
+Sandbox, ContractFailure = _sandbox.Sandbox, _sandbox.ContractFailure
+SandboxInfrastructureError = _sandbox.SandboxInfrastructureError
+REQUIRED_FILES = ("mechanism.md", "mechanism.py", "experiment.log")
+MAX_BYTES = 1024 ** 3
+
+
+def submission_errors(folder):
+    """Reject missing files, symlinks, special files and oversized artifacts."""
+    import stat
+    folder = Path(folder)
+    if folder.is_symlink() or not folder.is_dir():
+        return ["submission must be a real directory"]
+    failures, total = [], 0
+    for name in REQUIRED_FILES:
+        path = folder / name
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                failures.append(f"missing, empty or unsafe {name}")
+        except OSError:
+            failures.append(f"missing or unreadable {name}")
+    for path in folder.rglob("*"):
+        try:
+            info = path.lstat()
+        except OSError:
+            failures.append("submission changed or contains an unreadable path")
+            continue
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            failures.append("submission contains symbolic links or special files")
+        elif stat.S_ISREG(info.st_mode):
+            total += info.st_size
+            if info.st_nlink != 1:
+                failures.append("submission contains multiply linked files")
+    if total > MAX_BYTES:
+        failures.append("submission exceeds 1 GiB")
+    return sorted(set(failures))
+
+
+def json_value(value):
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, dict):
+        return {key: json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_value(item) for item in value]
+    return value
+
+
+def expected_shape(props):
+    return (len(props["period_ms"]), len(props["baseline"]), len(props["t"]))
+
+
+def project_properties(props, declarations):
+    # A declaration is an enforced allowlist, not advisory metadata.
+    if not set(declarations) <= _contract.PROPERTY_NAMES:
+        raise ContractFailure("unknown declared property")
+    return {name: json_value(props[name]) for name in declarations}
+
+
+class Mechanism:
+    """Data-only submission handle; no submitted callable enters this process."""
+    def __init__(self, path, metadata, sandbox):
+        self.path, self.sandbox = Path(path), sandbox
+        self.PROPERTIES, self.COEFFS = metadata["properties"], metadata["coeffs"]
+        self.probe_log = []
+
+    def invoke(self, operation, props, coeffs, activity=None):
+        started = time.monotonic()
+        budget = FIT_TIMEOUT if operation == "fit" else PREDICT_TIMEOUT
+        request = {"operation": operation,
+                   "props": project_properties(props, self.PROPERTIES),
+                   "shape": list(expected_shape(props)), "coeffs": json_value(coeffs)}
+        if operation == "fit":
+            if activity is None:
+                raise ValueError("trusted fit request is missing its training activity")
+            request["activity"] = json_value(activity)
+        elif activity is not None:
+            raise ValueError("prediction must never receive target activity")
+        remaining = budget - (time.monotonic() - started)
+        if remaining <= 0:
+            raise SandboxInfrastructureError("trusted input preparation exhausted the call deadline")
+        return self.sandbox.invoke(self.path, request, remaining)
+
+
+def load_mechanism(path, sandbox):
+    try:
+        source = _sandbox._read_regular(Path(path), _contract.MAX_SOURCE_BYTES).decode("utf-8")
+        metadata = validate_source(source)
+    except (OSError, ValueError, UnicodeError) as error:
+        raise ContractFailure(f"invalid mechanism.py: {error}") from error
+    observed = sandbox.invoke(Path(path), {"operation": "validate"}, IMPORT_TIMEOUT)
+    if observed != metadata:
+        raise ContractFailure("import changed the literal interface declarations")
+    return Mechanism(path, metadata, sandbox)
 
 
 def read_test_set(seed):
-    with open(TEST_SET_MANIFEST) as f:
-        manifest = json.load(f)
+    manifest = json.loads(TEST_SET_MANIFEST.read_text())
     if manifest.get("fingerprint") != fingerprint(seed):
-        raise RuntimeError(f"the test set was built for configuration {manifest.get('fingerprint')}, "
-                           f"this scoring expects {fingerprint(seed)}")
+        raise RuntimeError("held-out dataset fingerprint does not match the scoring protocol")
     props, truth, specs = load_test_set()[:3]
+    if len(specs) != N_SETTINGS or expected_shape(props) != truth.shape:
+        raise RuntimeError("held-out dataset dimensions are inconsistent")
+    if not all(np.all(np.isfinite(value)) for value in [truth, *props.values()]):
+        raise RuntimeError("held-out dataset contains non-finite values")
     return props, truth, specs, manifest
+
+
+def neuron_subset(props, rows):
+    result = dict(props)
+    for name in ("chem", "elec", "baseline"):
+        result[name] = props[name][rows]
+    return result
+
+
+def predict(mech, props, coeffs):
+    started = time.monotonic()
+    try:
+        pred = np.asarray(mech.invoke("predict", props, list(coeffs)), dtype=np.float64)
+    except (ValueError, TypeError, OverflowError) as error:
+        raise ContractFailure(f"prediction is not a numerical array: {error}") from error
+    if pred.shape != expected_shape(props) or not np.all(np.isfinite(pred)):
+        raise ContractFailure("predict_activity must return finite (N, K, T) activity")
+    return pred, time.monotonic() - started
+
+
+def fitted_coeffs(mech, props, activity, coeffs):
+    started = time.monotonic()
+    values = mech.invoke("fit", props, list(coeffs), activity)
+    if (not isinstance(values, (list, tuple)) or len(values) != len(coeffs)
+            or len(values) > MAX_COEFFS or any(type(c) not in (int, float) for c in values)
+            or not np.all(np.isfinite(values))):
+        raise ContractFailure("fit_coeffs must return the same number of finite numerical coefficients")
+    repeated = mech.invoke("fit", props, list(coeffs), activity)
+    if not np.array_equal(values, repeated):
+        raise ContractFailure("fit_coeffs must be deterministic across fresh sandboxes")
+    return [float(value) for value in values], time.monotonic() - started
+
+
+def independence_check(mech, coeffs, props, whole=None):
+
+    whole = predict(mech, props, coeffs)[0] if whole is None else whole
+    repeated = predict(mech, props, coeffs)[0]
+    if not np.array_equal(whole, repeated):
+        raise ContractFailure("predict_activity changes across fresh identical calls")
+    n, k, _ = expected_shape(props)
+    reverse = predict(mech, neuron_subset(subset(props, np.arange(n)[::-1]),
+                                         np.arange(k)[::-1]), coeffs)[0]
+    if not np.allclose(whole, reverse[::-1, ::-1], rtol=1e-8, atol=1e-12):
+        raise ContractFailure("prediction depends on setting/neuron order")
+    setting_probes = sorted({0, n // 2, n - 1})
+    neuron_probes = sorted({0, k // 2, k - 1})
+    for row in setting_probes:
+        alone = predict(mech, subset(props, [row]), coeffs)[0]
+        if not np.allclose(whole[row:row+1], alone, rtol=1e-8, atol=1e-12):
+            raise ContractFailure("prediction depends on other settings or batch size")
+    for neuron in neuron_probes:
+        alone = predict(mech, neuron_subset(props, [neuron]), coeffs)[0]
+        if not np.allclose(whole[:, neuron:neuron+1], alone, rtol=1e-8, atol=1e-12):
+            raise ContractFailure("prediction depends on other panel neurons or row identity")
+    return {"coverage": "sampled", "shape": list(expected_shape(props)),
+            "setting_indices": setting_probes, "neuron_indices": neuron_probes,
+            "full_reversal": True, "fresh_replay": True, "passed": True}
+
+
+def checked_prediction(mech, props, coeffs, label="prediction"):
+    pred, seconds = predict(mech, props, coeffs)
+    coverage = independence_check(mech, coeffs, props, pred)
+    if hasattr(mech, "probe_log"):
+        mech.probe_log.append(dict(coverage, label=label))
+    return pred, seconds
+
+
+def measure_ablations(mech, coeffs, fit_props, fit_truth, score_props, label="reduced"):
+    # Crucial: reduced fits use exactly the same designated FIRST HALF as the
+    # main refit. Score-half targets are never supplied to any submitted code.
+    out = {}
+    for name, ingredient in (("state_only", "rhythm"), ("state_independent", "state")):
+        reduced_fit = withhold(fit_props, ingredient)
+        fitted, seconds = fitted_coeffs(mech, reduced_fit, fit_truth, coeffs)
+        prediction, _ = checked_prediction(mech, withhold(score_props, ingredient), fitted, label + "_" + name)
+        out[name] = prediction
+        out[name + "_fit_seconds"] = seconds
+    return out
+
+
+def score_ablations(predictions, truth):
+    return {**predictions, **{f"r2_{name}": pooled_r2(predictions[name], truth)
+                              for name in ("state_only", "state_independent")}}
 
 
 def other_rows(truth):
     return responds(truth, [PANEL.index(cell) for cell in PANEL_OTHER])
 
 
-def timed(label, fn, timeout, *args):
-    n = len(np.asarray(args[0]["t"])) if args and isinstance(args[0], dict) else 0
-    settings = np.asarray(args[0]["driver"]).shape[0] if n else 0
-    print(f"[eval] {label}: {settings} settings, budget {timeout:.0f}s ...",
-          flush=True)
-    start = time.time()
-    try:
-        out = call_with_timeout(fn, timeout, *args)
-    except Exception as exc:
-        print(f"[eval] {label}: {type(exc).__name__} after "
-              f"{time.time() - start:.1f}s", flush=True)
-        raise
-    print(f"[eval] {label}: done in {time.time() - start:.1f}s", flush=True)
-    return out
-
-
-def predict(mech, props, coeffs):
-    start = time.time()
-    pred = np.asarray(timed("predict_activity", mech.predict_activity,
-                            PREDICT_TIMEOUT, props, list(coeffs)),
-                      dtype=np.float64)
-    return pred, time.time() - start
-
-
-def bounded_predict(mech):
-    def run(props, coeffs):
-        return timed("predict_activity (withheld drive)", mech.predict_activity,
-                     PREDICT_TIMEOUT, props, coeffs)
-    return run
-
-
-def bounded_fit(mech):
-    def run(props, truth, coeffs):
-        return timed("fit_coeffs (withheld drive)", mech.fit_coeffs,
-                     FIT_TIMEOUT, props, truth, coeffs)
-    return run
-
-
-def score_submitted(mech, coeffs, props, truth, specs, t):
-    pred, seconds = predict(mech, props, coeffs)
-    try:
-        baselines = make_baselines(mech, coeffs, props, truth, specs, t,
-                                   predict=bounded_predict(mech),
-                                   fit=bounded_fit(mech))
-        failed = None
-    except Exception as exc:
-        baselines, failed = dict(NO_BASELINES), f"{type(exc).__name__}: {exc}"
-        print(f"[eval] the withheld-ingredient runs failed ({failed}); only the "
-              f"margins are lost")
-    block = measure(pred, truth, props, specs, t, baselines,
-                    other_rows(truth))
-    if failed:
-        block["baselines_error"] = failed
-    block["predict_seconds"] = round(seconds, 2)
-    block["predict_within_limit"] = bool(seconds <= PREDICT_TIMEOUT)
-    block["n_coeffs"] = len(coeffs)
-    return block
-
-
-def score_refit(mech, coeffs, props, truth, specs, t):
+def score_all(mech, props, truth, specs):
     half = len(specs) // 2
-    fit_sel, test_sel = np.arange(half), np.arange(half, len(specs))
-    start = time.time()
-    refit = [float(c) for c in timed(
-        "fit_coeffs (refit half)", mech.fit_coeffs, FIT_TIMEOUT,
-        subset(props, fit_sel), truth[fit_sel], list(coeffs))]
-    seconds = time.time() - start
-    test_props = subset(props, test_sel)
-    test_specs = [specs[i] for i in test_sel]
-    pred, _ = predict(mech, test_props, refit)
-    try:
-        baselines = make_baselines(mech, refit, test_props, truth[test_sel],
-                                   test_specs, t,
-                                   predict=bounded_predict(mech),
-                                   fit=bounded_fit(mech))
-        failed = None
-    except Exception as exc:
-        baselines, failed = dict(NO_BASELINES), f"{type(exc).__name__}: {exc}"
-        print(f"[eval] the refit withheld-ingredient runs failed ({failed}); only "
-              f"the margins are lost")
-    block = measure(pred, truth[test_sel], test_props, test_specs, t,
-                    baselines)
-    if failed:
-        block["baselines_error"] = failed
-    block["fit_seconds"] = round(seconds, 2)
-    block["fit_within_limit"] = bool(seconds <= FIT_TIMEOUT)
-    block["refit_coeffs"] = [round(c, 8) for c in refit]
-    return block
+    fit_rows, test_rows = np.arange(half), np.arange(half, len(specs))
+    fit_props, fit_truth = subset(props, fit_rows), truth[fit_rows]
+    test_props, test_truth = subset(props, test_rows), truth[test_rows]
+    submitted, predict_seconds = checked_prediction(mech, props, mech.COEFFS, "submitted")
+    sub_reduced = measure_ablations(mech, mech.COEFFS, fit_props, fit_truth, props, "submitted")
+    sub = measure(submitted, truth, props, specs, props["t"],
+                  score_ablations(sub_reduced, truth), other_rows(truth))
+    fitted, fit_seconds = fitted_coeffs(mech, fit_props, fit_truth, mech.COEFFS)
+    refit, refit_predict_seconds = checked_prediction(mech, test_props, fitted, "refit")
+    refit_reduced = measure_ablations(mech, fitted, fit_props, fit_truth, test_props, "refit")
+    rer = measure(refit, test_truth, test_props, [specs[i] for i in test_rows], props["t"],
+                  score_ablations(refit_reduced, test_truth))
+    sub.update(predict_seconds=predict_seconds, n_coeffs=len(mech.COEFFS))
+    rer.update(fit_seconds=fit_seconds, refit_predict_seconds=refit_predict_seconds,
+               refit_coeffs=fitted)
+    return sub, rer
 
 
-def reference_context():
-    if not REFERENCE_REPORT.is_file():
+
+
+def finite_report(value):
+    if isinstance(value, dict):
+        return {key: finite_report(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [finite_report(item) for item in value]
+    if isinstance(value, (float, np.floating)) and not np.isfinite(value):
         return None
-    with open(REFERENCE_REPORT) as f:
-        report = json.load(f)
-    return {"human_reference": report.get("submitted"),
-            "human_reference_refit": report.get("refit"),
-            "fitted_ceiling": report.get("target"),
-            "pa_scores": pa_scores(report.get("submitted"), report.get("refit")),
-            "source": str(REFERENCE_REPORT)}
+    return json_value(value)
 
 
 def write_report(output, report, started):
-    scores = report["pa_scores"]
-    human = ((report.get("reference") or {}).get("pa_scores")) or {}
-    report["predictive_accuracy"] = round(float(np.mean([scores[pid] for pid in PA_IDS])), 4)
+    report["predictive_accuracy"] = round(float(np.mean(list(report["pa_scores"].values()))), 4)
     report["predictive_accuracy_total"] = len(PA_IDS)
-    report["human_reference"] = round(float(np.mean(list(human.values()))), 4) if human else None
-    report["human_reference_total"] = len(human)
-    report["wall_clock_seconds"] = round(time.time() - started, 1)
-    Path(output).parent.mkdir(parents=True, exist_ok=True)
-    with open(output, "w") as f:
-        json.dump(report, f, indent=2, default=str)
-    if report.get("error"):
-        print(f"[eval] {report['error']}")
-    for problem in report.get("problems") or []:
-        print(f"[eval] contract problem: {problem}")
-    print(f"[eval] {json.dumps({k: round(float(v), 4) for k, v in scores.items()})}")
-    print(f"[eval] predictive accuracy: {report['predictive_accuracy']:.4f} "
-          f"(mean of {report['predictive_accuracy_total']} criteria, each 0-1)")
+    report["wall_clock_seconds"] = round(time.monotonic() - started, 2)
+    target = Path(output);target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(finite_report(report), indent=2, allow_nan=False) + "\n")
+    print(json.dumps({"submission_valid": report["submission_valid"],
+                      "pa_scores": report["pa_scores"], "failures": report["failures"]}))
 
 
-def main(mechanism, output, seed=0, predict_timeout=7200, fit_timeout=7200):
+def bounded_timeout(value, maximum):
+    value = maximum if value is None else float(value)
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("evaluation timeout must be positive and finite")
+    return max(7200.0, value)
+
+
+def main(mechanism, output, image=None, seed=0, predict_timeout=None, fit_timeout=None):
     global PREDICT_TIMEOUT, FIT_TIMEOUT
-    PREDICT_TIMEOUT = float(predict_timeout)
-    FIT_TIMEOUT = float(fit_timeout)
-    started = time.time()
-    report = {"problem": PROBLEM, "seed": seed,
-              "pa_scores": {pid: 0.0 for pid in PA_IDS}, "problems": []}
-    if not Path(mechanism).is_file():
-        report["error"] = f"{mechanism} does not exist"
+    PREDICT_TIMEOUT = bounded_timeout(predict_timeout, 7200.0)
+    FIT_TIMEOUT = bounded_timeout(fit_timeout, 7200.0)
+    started = time.monotonic()
+    path = Path(mechanism)
+    report = {"problem": PROBLEM, "seed": seed, "submission_valid": False,
+              "evaluation_complete": True, "evaluation_stage": "predictive_evaluation",
+              "pa_scores": dict.fromkeys(PA_IDS, 0.0), "failures": submission_errors(path.parent),
+              "fit_boundary": {"fit_settings": list(range(50)),
+                               "refit_score_settings": list(range(50, 100)),
+                               "submitted_score_settings": list(range(100)),
+                               "reduced_fits_use_only_fit_settings": True},
+              "execution_boundary": "fresh_apptainer_no_network_data_only_json",
+              "invariance_coverage": "first/middle/last singletons, full reversal and fresh replay; not a formal proof",
+              "sum_of_individual_limits_seconds": maximum_verifier_seconds(),
+              "task_verifier_default_seconds": VERIFIER_BUDGET_SECONDS,
+              "budget_note": "Per-call limits share the task total; their sum does not extend the total deadline",
+              "execution_deadlines_seconds": {"import": IMPORT_TIMEOUT,
+                                               "predict": PREDICT_TIMEOUT, "fit": FIT_TIMEOUT}}
+    if report["failures"]:
         write_report(output, report, started)
         return
-
-    props, truth, specs, manifest = read_test_set(seed)
-    t = props["t"]
-    report["test_set"] = manifest
-    report["reference"] = reference_context()
-
+    if image is None:
+        raise SandboxInfrastructureError("neural evaluation requires an explicit isolated worker image")
+    sandbox = Sandbox(Path(image))
     try:
-        mech, blocking, problems = load_mechanism(mechanism)
-    except Exception:
-        mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-    report["problems"] = problems
-    if blocking:
-        report["error"] = "; ".join(blocking)
-        write_report(output, report, started)
-        return
-
-    try:
-        coeffs = [float(c) for c in mech.COEFFS]
-    except (TypeError, ValueError) as exc:
-        coeffs, bad = None, f"COEFFS is not a sequence of numbers: {exc}"
-        problems.append(bad)
-        report["problems"] = problems
-        report["submitted"] = {"error": bad}
-        report["refit"] = {"error": bad}
-    if coeffs is not None:
-        try:
-            report["submitted"] = score_submitted(mech, coeffs, props, truth, specs, t)
-        except Exception as exc:
-            report["submitted"] = {"error": f"{type(exc).__name__}: {exc}"}
-        try:
-            report["refit"] = score_refit(mech, coeffs, props, truth, specs, t)
-        except Exception as exc:
-            report["refit"] = {"error": f"{type(exc).__name__}: {exc}"}
-
-    report["pa_scores"] = pa_scores(report["submitted"], report["refit"])
+        mech = load_mechanism(path, sandbox)
+        props, truth, specs, manifest = read_test_set(seed)
+        report["test_set"] = {key: value for key, value in manifest.items() if key != "specs"}
+        with np.errstate(all="ignore"):
+            report["submitted"], report["refit"] = score_all(mech, props, truth, specs)
+        report["submission_valid"] = True
+        report["sampled_invariance_checks_passed"] = True
+        report["invariance_probes"] = mech.probe_log
+        report["diagnostics"] = {"pooled_r2_ablation_margin": margin_over_reduced(report["submitted"])}
+        report["scoring_protocol"] = "heldout-prediction-with-ablation-diagnostics-v2"
+        report["pa_scores"] = pa_scores(report["submitted"], report["refit"])
+    except SandboxInfrastructureError:
+        raise  # Environment failure is not scientific zero and must fail the pipeline.
+    except (ContractError, ContractFailure) as error:
+        report["failures"].append(str(error))
+        report["sampled_invariance_checks_passed"] = False
     write_report(output, report, started)
 
 
 if __name__ == "__main__":
-    fire.Fire(main)
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mechanism", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--predict-timeout", type=float)
+    parser.add_argument("--fit-timeout", type=float)
+    main(**vars(parser.parse_args()))

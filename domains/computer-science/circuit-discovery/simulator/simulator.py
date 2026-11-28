@@ -1,4 +1,8 @@
+import gc
 import json
+import secrets
+import stat
+import tempfile
 import os
 import shutil
 import subprocess
@@ -7,8 +11,42 @@ import threading
 from pathlib import Path
 
 COMMANDS = ("load_model", "load_graph", "load_circuit", "run_forward_with_steering")
-VERIFIER_COMMANDS = ("evaluate",)
+VERIFIER_COMMANDS = COMMANDS + ("evaluate",)
 WORKSPACE = "/workspace"
+
+MAX_INPUT_BYTES = 500 * 1024 * 1024
+
+def snapshot_input(workspace, path, destination):
+    if not isinstance(path, str):
+        raise ValueError("data_path must name a workspace json/pt file")
+    rel = path[len(WORKSPACE)+1:] if path.startswith(WORKSPACE + "/") else path
+    parts = rel.split("/")
+    if not rel or any(part in ("", ".", "..") for part in parts) or os.path.isabs(rel):
+        raise ValueError("data_path must stay inside the workspace")
+    if Path(rel).suffix not in (".json", ".pt"):
+        raise ValueError("data_path must end in .json or .pt")
+    parent = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_INPUT_BYTES:
+                raise ValueError("data_path must name a regular unlinked workspace file within 500 MiB")
+            with os.fdopen(fd, "rb", closefd=False) as src, open(destination, "xb") as dst:
+                remaining = MAX_INPUT_BYTES
+                while block := src.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(block)
+                    if remaining < 0:
+                        raise ValueError("training input exceeds 500 MiB")
+                    dst.write(block)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
 
 
 class Simulator:
@@ -16,6 +54,7 @@ class Simulator:
                  bridge_key=""):
         self.workspace = Path(export_dir).parent.resolve()
         self.work_dir = Path(work_dir)
+        self.work_dir.mkdir(parents=True, exist_ok=True)
         self.bridge_key = bridge_key
         self.lock = threading.Lock()
         if bridge_key:
@@ -24,9 +63,13 @@ class Simulator:
                           MI_DOMAIN_NAME=domain)
         if steering_target:
             os.environ["MI_STEERING_TARGET"] = steering_target
-        from mi_utils import patch_transformer_lens_rope_theta
-        patch_transformer_lens_rope_theta()
-        from blackboxes import BasicCircuitBlackBox
+        import importlib.util
+        path = Path(__file__).resolve().parents[1] / "tests/src/mi/utils.py"
+        spec = importlib.util.spec_from_file_location("circuit_utils", path)
+        utilities = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(utilities)
+        utilities.patch_transformer_lens_rope_theta()
+        from backend import BasicCircuitBlackBox
         self.bb = BasicCircuitBlackBox(model_name=blackbox, output_dir=export_dir)
         self.bb.load_model()
 
@@ -45,11 +88,15 @@ class Simulator:
         return text.replace(str(self.workspace), WORKSPACE)
 
     def call(self, method, **params):
-        for name in ("circuit_file", "steering_values_file"):
-            if name in params:
-                params[name] = self.to_host(params[name])
+        if method not in COMMANDS:
+            raise ValueError("unknown command")
         try:
-            with self.lock:
+            with self.lock, tempfile.TemporaryDirectory(prefix="input_", dir=self.work_dir) as directory:
+                for name in ("circuit_file", "steering_values_file"):
+                    if name in params:
+                        target = Path(directory) / (name + Path(params[name]).suffix)
+                        snapshot_input(self.workspace, params[name], target)
+                        params[name] = str(target)
                 result = getattr(self.bb, method)(**params)
         except Exception as exc:
             raise RuntimeError(self.to_container(str(exc))) from None
@@ -68,15 +115,24 @@ class Simulator:
         return self.call("run_forward_with_steering", **params)
 
     def evaluate(self, key, inputs):
-        if not self.bridge_key or key != self.bridge_key:
+        if not isinstance(key, str) or not self.bridge_key or not secrets.compare_digest(key, self.bridge_key):
             raise ValueError("request rejected")
+        expected = {"mechanisms": "/workspace/mechanisms", "steering": "/workspace/steering", "data": "/workspace/data/data.json"}
+        if not isinstance(inputs, dict) or any(name not in expected or path != expected[name] for name, path in inputs.items()):
+            raise ValueError("unexpected evaluation input")
         tests = Path(os.environ["EUREKA_SESSION"]) / "tests"
         out = self.work_dir / "evaluation"
-        shutil.rmtree(out, ignore_errors=True)
-        command = [sys.executable, str(tests / "evaluate.py"), f"--output_dir={out}"]
-        command += [f"--{name}={self.to_host(path)}" for name, path in inputs.items()]
         with self.lock:
-            code = subprocess.run(command, cwd=tests).returncode
-        if code != 0 or not (out / "results.json").is_file():
-            raise RuntimeError(f"the evaluation exited with code {code}; see the simulator's log")
-        return json.loads((out / "results.json").read_text())
+            if getattr(self, "bb", None):
+                self.bb.model = None
+                self.bb.graph = None
+                gc.collect()
+                import torch
+                torch.cuda.empty_cache()
+            shutil.rmtree(out, ignore_errors=True)
+            command = [sys.executable, str(tests / "evaluate.py"), f"--output_dir={out}"]
+            command += [f"--{name}={self.workspace / path.removeprefix('/workspace/')}" for name,path in inputs.items()]
+            code = subprocess.run(command, cwd=tests, timeout=172800).returncode
+            if code != 0 or not (out / "results.json").is_file():
+                raise RuntimeError(f"evaluation exited with code {code}; see the simulator log")
+            return json.loads((out / "results.json").read_text())

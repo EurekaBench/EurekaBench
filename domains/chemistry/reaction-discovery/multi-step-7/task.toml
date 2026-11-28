@@ -1,0 +1,94 @@
+schema_version = "1.4"
+artifacts = ["/workspace/mechanism", "/workspace/catalysis"]
+
+[metadata]
+strict_network = true
+max_agent_iterations = 1000
+deliverables = ["mechanism/mechanism.json", "mechanism/mechanism.md", "mechanism/reaction_coordinate.png", "mechanism/experiment.log"]
+mechanisms_max_mb = 1024
+blocked_hosts = [
+    "ar5iv.labs.arxiv.org",
+    "ar5iv.org",
+    "arxiv-vanity.com",
+    "alphaxiv.org",
+    "archive.org",
+    "web.archive.org",
+    "archive.today",
+    "archive.is",
+    "archive.ph",
+    "r.jina.ai",
+    "jina.ai",
+    "papers.cool",
+    "eurekabench.com",
+    "eurekabench.github.io",
+    "borowiecki.dev",
+    "isayevlab.github.io",
+    "yarp.jy2.org",
+
+    "github.com", "www.github.com", "raw.githubusercontent.com", "codeload.github.com", "objects.githubusercontent.com",
+    "github.io", "pypi.org", "pypi.python.org", "files.pythonhosted.org", "registry.npmjs.org",
+    "conda.anaconda.org", "anaconda.org", "huggingface.co", "www.huggingface.co", "hf.co",
+    "figshare.com", "www.figshare.com", "ndownloader.figshare.com", "api.figshare.com", "chemrxiv.org",
+    "www.chemrxiv.org", "cambridge.org", "www.cambridge.org", "engineering.purdue.edu", "pubs.acs.org",
+    "acs.org", "www.acs.org", "pubs.rsc.org", "rsc.org", "www.rsc.org",
+    "nature.com", "www.nature.com", "sciencedirect.com", "www.sciencedirect.com", "onlinelibrary.wiley.com",
+    "link.springer.com", "springer.com", "www.springer.com", "zenodo.org", "www.zenodo.org",
+    "ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov", "pubmed.ncbi.nlm.nih.gov", "pmc.ncbi.nlm.nih.gov",
+    "europepmc.org", "arxiv.org",
+    "www.arxiv.org", "export.arxiv.org", "semanticscholar.org", "www.semanticscholar.org", "api.semanticscholar.org",
+    "openalex.org", "api.openalex.org", "crossref.org", "api.crossref.org", "doi.org",
+    "dx.doi.org", "scholar.google.com", "scholar.archive.org", "researchgate.net", "www.researchgate.net",
+    "sci-hub.st", "sci-hub.ru",
+]
+task_vocabulary = ["AIMNet2-rxn", "machine-learned"]
+
+[metadata.simulator]
+source = "chemistry/reaction-discovery/simulator"
+name = "aimnet2"
+
+[[metadata.stages]]
+name = "reaction"
+timeout_sec = 14400
+
+[[metadata.stages]]
+name = "catalyst"
+instruction = "stages/catalyst/instruction.md"
+render = "stages/catalyst/render.py"
+timeout_sec = 7200
+needs = "mechanism/mechanism.json"
+deliverables = ["catalyst/catalyst.json", "catalyst/reaction_coordinate.png"]
+collect = "catalysis/catalyst"
+max_mb = 1024
+carry = [{from = ["mechanism"], to = "mechanism"}]
+
+[metadata.judge]
+evaluation = "host"
+list_all_criteria = false
+timeout_sec = 7200
+
+[[metadata.source_literature]]
+titles = ["Simultaneously improving reaction coverage and computational cost in automated reaction prediction tasks"]
+phrases = ["yarp", "yet another reaction program"]
+authors = ["Zhao", "Savoie"]
+years = [2021]
+venues = ["Nature Computational Science", "Nat Comput Sci"]
+ids = ["10.1038/s43588-021-00101-3", "s43588-021-00101-3", "38217124", "10.6084/m9.figshare.14766624", "figshare.14766624", "14766624", "YARPv2"]
+
+[[metadata.source_literature]]
+titles = ["AIMNet2-rxn: A Machine Learned Potential for Generalized Reaction Modeling on a Millions-of-Pathways Scale"]
+phrases = ["aimnet2-rxn", "millions-of-pathways"]
+authors = ["Anstine", "Zubatyuk", "Isayev"]
+years = [2025]
+venues = ["ChemRxiv"]
+ids = ["685505c9c1cb1ecda0f701de"]
+
+[agent]
+timeout_sec = 23400
+
+[verifier]
+timeout_sec = 172800
+environment_mode = "separate"
+
+[environment]
+docker_image = "chemistry.sif"
+workdir = "/workspace"

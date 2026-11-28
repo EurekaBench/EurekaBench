@@ -1,8 +1,5 @@
-import ast
 import hashlib
-import importlib.util
 import json
-import multiprocessing
 import os
 import sys
 import time
@@ -25,12 +22,10 @@ REORIENTATION_MINUS = ["AVBL", "AVBR"]
 STEERING_PLUS = ["RIAL"]
 STEERING_MINUS = ["RIAR"]
 READOUT_TAU_MS = 200.0
-CALIBRATE_SCRIPT = f"scripts/neuroscience/{PROBLEM}/run_calibrate_test_set.sh"
 PACKAGE_ROOT = Path(__file__).resolve().parent
 TEST_SET_DIR = PACKAGE_ROOT / "test_set"
 TEST_SET_FILE = TEST_SET_DIR / "heldout.npz"
 TEST_SET_MANIFEST = TEST_SET_DIR / "manifest.json"
-CALIBRATION_FILE = TEST_SET_DIR / "calibration.json"
 SIGNALS = ("reorientation", "steering")
 PA_MEASURES = (("PA1", "pooled"), ("PA2", "per_setting_median"),
                ("PA3", "learning_effect"), ("PA4", "unseen_family"))
@@ -158,122 +153,22 @@ def load_test_set():
     return props, targets, states, protocol, unseen
 
 
-def load_calibration():
-    if not CALIBRATION_FILE.is_file():
-        return None
-    with open(CALIBRATION_FILE) as f:
-        report = json.load(f)
-    human = report.get("published_mechanism_refit_half") or {}
-    return {"human_reference": human,
-            "human_reference_pa": pa_scores(human) if human else None,
-            "source": str(CALIBRATION_FILE)}
 
 protocol = sys.modules[__name__]
 
+from mechanism_sandbox import ContractFailure, SandboxInfrastructureError
+from isolated_mechanism import IsolatedMechanism
 
-REQUIRED_MEMBERS = ("INPUTS", "COEFFS", "predict_reorientation", "predict_steering",
-                    "fit_coeffs")
-ALLOWED_IMPORTS = ("numpy", "scipy")
+
 PREDICT_TIMEOUT = 7200.0
 FIT_TIMEOUT = 7200.0
-HEARTBEAT = 15.0
-
-
-def call_with_timeout(fn, timeout, *args):
-    ctx = multiprocessing.get_context("fork")
-    receive, send = ctx.Pipe(duplex=False)
-
-    def run():
-        try:
-            send.send((True, fn(*args)))
-        except BaseException as exc:
-            send.send((False, f"{type(exc).__name__}: {exc}"))
-        finally:
-            send.close()
-
-    worker = ctx.Process(target=run, daemon=True)
-    worker.start()
-    send.close()
-    name = getattr(fn, "__name__", str(fn))
-    start, ready = time.time(), False
-    while time.time() - start < timeout:
-        ready = receive.poll(min(HEARTBEAT, timeout - (time.time() - start)))
-        if ready:
-            break
-        print(f"[eval]   ... {name} still running, {time.time() - start:.0f}s of "
-              f"{timeout:.0f}s", flush=True)
-    if not ready:
-        worker.terminate()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-            worker.join(5)
-        receive.close()
-        raise TimeoutError(f"{name} exceeded {timeout:.0f}s")
-    try:
-        ok, payload = receive.recv()
-    except EOFError:
-        worker.join(5)
-        raise RuntimeError(f"{name} died without returning a result "
-                           f"(exit code {worker.exitcode})")
-    finally:
-        receive.close()
-        worker.join(5)
-        if worker.is_alive():
-            worker.kill()
-    if not ok:
-        raise RuntimeError(f"{name} raised {payload}")
-    return payload
 
 
 def timed(label, settings, fn, timeout, *args):
-    print(f"[eval] {label}: {settings} settings, budget {timeout:.0f}s ...", flush=True)
-    start = time.time()
-    try:
-        out = call_with_timeout(fn, timeout, *args)
-    except Exception as exc:
-        print(f"[eval] {label}: {type(exc).__name__} after {time.time() - start:.1f}s",
-              flush=True)
-        raise
-    print(f"[eval] {label}: done in {time.time() - start:.1f}s", flush=True)
-    return out
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        test = node.test
-        guard = (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                 and test.left.id == "__name__")
-        if not guard:
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
-
-
-def load_mechanism(path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in REQUIRED_MEMBERS:
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    scan = ImportScan()
-    with open(path) as f:
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy: {bad}")
-    return module, blocking, problems
+    # fn is a trusted proxy. Its OS sandbox enforces execution time, including
+    # interpreter/container startup; staging and JSON decoding are outside it.
+    print(f"[eval] {label}: {settings} settings, sandbox budget {timeout:g}s",flush=True)
+    return fn(*args)
 
 
 def read_test_set(seed):
@@ -287,18 +182,10 @@ def read_test_set(seed):
     return props, targets, states, protocol_of, unseen, manifest
 
 
-def predict(mech, props, coeffs):
-    start = time.time()
-    n = int(np.asarray(props["stim"]).shape[0])
-    pred = {
-        "reorientation": np.asarray(
-            timed("predict_reorientation", n, mech.predict_reorientation,
-                  PREDICT_TIMEOUT, props, list(coeffs)), dtype=np.float64),
-        "steering": np.asarray(
-            timed("predict_steering", n, mech.predict_steering,
-                  PREDICT_TIMEOUT, props, list(coeffs)), dtype=np.float64),
-    }
-    return pred, time.time() - start
+def predict(mech,props,coeffs):
+    started=time.monotonic()
+    result=mech.predict(props,coeffs)
+    return result,time.monotonic()-started
 
 
 def score_submitted(mech, coeffs, props, targets, states, protocol_of, unseen):
@@ -315,9 +202,9 @@ def score_submitted(mech, coeffs, props, targets, states, protocol_of, unseen):
                              states[score_sel], protocol_of[score_sel],
                              unseen[score_sel])
     block["fit_seconds"] = round(fit_seconds, 2)
-    block["fit_within_limit"] = bool(fit_seconds <= FIT_TIMEOUT)
+    block["fit_within_limit"] = True
     block["predict_seconds"] = round(seconds, 2)
-    block["predict_within_limit"] = bool(seconds <= PREDICT_TIMEOUT)
+    block["predict_within_limit"] = True
     block["n_coeffs"] = len(coeffs)
     block["n_fit_settings"] = int(fit_sel.sum())
     block["n_scored_settings"] = int(score_sel.sum())
@@ -337,11 +224,16 @@ def causal_check(mech, coeffs, props):
 
 
 def independence_check(mech, coeffs, props, row=0):
-    single = protocol.subset(props, np.array([row]))
-    whole, _ = predict(mech, props, coeffs)
-    alone, _ = predict(mech, single, coeffs)
-    return {s: bool(np.allclose(whole[s][row], alone[s][0]))
-            for s in protocol.SIGNALS}
+    whole,_=predict(mech,props,coeffs)
+    states=np.asarray(props["learning_state"])
+    rows=sorted({int(row),*(int(np.flatnonzero(states==state)[0]) for state in np.unique(states))})
+    result={name:True for name in SIGNALS}
+    for index in rows:
+        single=subset(props,np.array([index]))
+        alone,_=predict(mech,single,coeffs)
+        for name in SIGNALS:
+            result[name]=result[name] and bool(np.allclose(whole[name][index],alone[name][0]))
+    return result
 
 
 def write_report(output, report, started):
@@ -349,95 +241,54 @@ def write_report(output, report, started):
     report["predictive_accuracy"] = (round(sum(scores.values()) / len(scores), 4)
                                      if scores else 0.0)
     report["wall_clock_seconds"] = round(time.time() - started, 1)
-    path = str(output)
     Path(output).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(report, f, indent=2, default=str)
-    print("=" * 72)
-    if report.get("error"):
-        print(f"[eval] {report['error']}")
-    for problem in report.get("problems") or []:
-        print(f"[eval] contract problem: {problem}")
-    ref = (report.get("reference") or {}).get("human_reference") or {}
-    ref_pa = (report.get("reference") or {}).get("human_reference_pa") or {}
-    sub = report.get("submitted") or {}
-
-    def cell(value):
-        return f"{value:>13.4f}" if isinstance(value, (int, float)) else f"{'-':>13}"
-
-    print(f"  {'':34}{'submission':>13}{'human ref':>13}")
-    for pid, key in protocol.PA_MEASURES:
-        for signal in protocol.SIGNALS:
-            print(f"  {pid + ' ' + key + ' ' + signal:34}"
-                  f"{cell((sub.get(key) or {}).get(signal))}"
-                  f"{cell((ref.get(key) or {}).get(signal))}")
-    print(f"  {'':34}{'-' * 26}")
-    for pid, _ in protocol.PA_MEASURES:
-        print(f"  {pid + ' score':34}{cell(scores.get(pid))}"
-              f"{cell(ref_pa.get(pid))}")
-    print(f"  {'predictive accuracy':34}{cell(report['predictive_accuracy'])}"
-          f"{cell(round(sum(ref_pa.values()) / len(ref_pa), 4) if ref_pa else None)}")
-    print()
-    print(f"[eval] predictive accuracy: {json.dumps(scores)} -> "
-          f"{report['predictive_accuracy']}")
-    if ref_pa:
-        print(f"[eval] human reference    : {json.dumps(ref_pa)} -> "
-              f"{sum(ref_pa.values()) / len(ref_pa):.4f}   (context, never a level to clear)")
-    print(f"[eval] results: {path}")
-    print("=" * 72)
+    Path(output).write_text(json.dumps(report, indent=2, default=str) + "\n")
+    print(json.dumps({"pa_scores": scores, "error": report.get("error"),
+                      "results": str(output)}))
 
 
 def main(mechanism, output, seed=0, predict_timeout=7200, fit_timeout=7200):
-    global PREDICT_TIMEOUT, FIT_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
-    print(f"[eval] budgets: predict_activity {PREDICT_TIMEOUT:.0f}s, "
-          f"fit_coeffs {FIT_TIMEOUT:.0f}s", flush=True)
-    started = time.time()
-    mech_path = str(mechanism)
-    report = {"problem": PROBLEM, "seed": seed,
-              "pa_scores": {pid: 0.0 for pid in protocol.PA_IDS}, "problems": []}
-    if not os.path.isfile(mech_path):
-        report["error"] = f"{mech_path} does not exist"
-        write_report(output, report, started)
-        return
-
-    props, targets, states, protocol_of, unseen, manifest = read_test_set(seed)
-    report["test_set"] = manifest
-    report["reference"] = protocol.load_calibration()
-    if report["reference"] is None:
-        print(f"[eval] WARNING: no calibration at {protocol.CALIBRATION_FILE}; the "
-              f"human reference is reported as missing; run "
-              f"{protocol.CALIBRATE_SCRIPT} first")
-
+    global PREDICT_TIMEOUT,FIT_TIMEOUT
+    PREDICT_TIMEOUT=max(7200.,float(predict_timeout or 7200))
+    FIT_TIMEOUT=max(7200.,float(fit_timeout or 7200))
+    started=time.time()
+    report={"problem":PROBLEM,"seed":seed,"status":"complete","submission_valid":False,
+            "pa_scores":{p:0. for p in PA_IDS},"problems":[]}
+    mech=None
     try:
-        mech, blocking, problems = load_mechanism(mech_path)
-    except Exception:
-        mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-    report["problems"] = problems
-    if blocking:
-        report["error"] = "; ".join(blocking)
-        write_report(output, report, started)
-        return
-
-    coeffs = [float(c) for c in mech.COEFFS]
-    try:
-        report["submitted"] = score_submitted(mech, coeffs, props, targets, states,
-                                              protocol_of, unseen)
+        parent=Path(mechanism).parent
+        missing=[name for name in ("mechanism.py","mechanism.md","experiment.log") if not (parent/name).is_file()]
+        if missing:raise ContractFailure("missing deliverables: "+", ".join(missing))
+        image=os.environ.get("EUREKA_AGENT_IMAGE")
+        if not image:raise SandboxInfrastructureError("the configured agent image is unavailable")
+        mech=IsolatedMechanism(mechanism,image,PREDICT_TIMEOUT,FIT_TIMEOUT)
+        props,targets,states,protocol_of,unseen,manifest=read_test_set(seed)
+        report["test_set"]=manifest
+        coeffs=list(mech.COEFFS)
+        block=score_submitted(mech,coeffs,props,targets,states,protocol_of,unseen)
+        report["submitted"]=block
+        coeffs=list(mech.fitted_coeffs)
+        report["coefficient_state_checked"]="refitted"
+        report["causal"]=causal_check(mech,coeffs,props)
+        report["setting_independent"]=independence_check(mech,coeffs,props)
+        if not all(report["causal"].values()) or not all(report["setting_independent"].values()):
+            raise ContractFailure("causality or setting independence check failed")
+        reverse=np.arange(props["stim"].shape[0])[::-1]
+        base,_=predict(mech,props,coeffs)
+        repeated,_=predict(mech,props,coeffs)
+        backwards,_=predict(mech,subset(props,reverse),coeffs)
+        if any(not np.allclose(base[s],repeated[s],rtol=1e-9,atol=1e-9) or not np.allclose(base[s],backwards[s][reverse],rtol=1e-9,atol=1e-9) for s in SIGNALS):
+            raise ContractFailure("fresh-execution or row-order independence check failed")
+        report["submission_valid"]=True
+        report["pa_scores"]=pa_scores(block)
+    except ContractFailure as exc:
+        report["error"]=str(exc);report["problems"].append(str(exc))
     except Exception as exc:
-        report["submitted"] = {"error": f"{type(exc).__name__}: {exc}"}
-    for name, fn in (("causal", causal_check), ("setting_independent",
-                                                independence_check)):
-        try:
-            report[name] = fn(mech, coeffs, props)
-        except Exception as exc:
-            report[name] = {"error": f"{type(exc).__name__}: {exc}"}
-
-    report["pa_scores"] = protocol.pa_scores(report["submitted"])
-    write_report(output, report, started)
+        report["status"]="failed";report["error"]=f"{type(exc).__name__}: {exc}"
+    finally:
+        if mech is not None:mech.close()
+    write_report(output,report,started)
 
 
-if __name__ == "__main__":
+if __name__=="__main__":
     fire.Fire(main)

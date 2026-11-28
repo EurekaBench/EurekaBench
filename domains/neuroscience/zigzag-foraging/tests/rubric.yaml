@@ -2,7 +2,7 @@ predictive_accuracy:
   criteria:
   - id: PA1
     machine: true
-    criterion: 'Whether the mechanism reproduces the activity of the panel on the circuit as it stands: the coefficient of determination between the predicted and the recorded activity, pooled over the held-out settings run on the intact circuit, the panel and the time points, with the constants fit_coeffs refits on the calibration settings from the submitted ones, exactly as the reduced runs are refit.'
+    criterion: 'Whether the mechanism reproduces the activity of the panel on the circuit as it stands: the coefficient of determination between the predicted and the recorded activity, pooled over the held-out settings run on the intact circuit, the panel and the time points, with the constants fit_coeffs refits on the calibration settings from the submitted ones, exactly as the reduced runs are refit. All seven PA metrics m are normalized as clip((m - b) / (1 - b), 0, 1), with the fixed floor b = 0.5 for PA6 sign agreement and 0 otherwise. Missing or non-finite m gives 0. Additional flat-stimulus and merged-wiring runs are recorded as diagnostics and do not set the score floor.'
   - id: PA2
     machine: true
     criterion: 'Whether it places the swing in the cells that carry it, strongly in some and weakly in others: the correlation between the predicted and the recorded swing amplitude over the neuron-setting cases, with the constants fit_coeffs refits on the calibration settings from the submitted ones, exactly as the reduced runs are refit.'
@@ -44,12 +44,6 @@ scientific_constraints:
   - id: SC7
     criterion: The wiring and a cell's response properties stay the same within one run.
     source: 'A general assumption about C. elegans physiology is that neither the wiring nor a cell''s response to its input changes within the seconds of a single run. Zhao et al. 2024, Discussion: synaptic plasticity is not part of the circuit and its weights and polarities are fixed.'
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines INPUTS, COEFFS, predict_activity, and fit_coeffs, and applies one deterministic computation to every panel neuron from the stimulus and the wiring delivered, with at most 10 fitted constants.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

@@ -45,8 +45,6 @@ class CLI:
                     param_overrides=param_overrides, data_reader=data_reader,
                     output_name=output_name)
 
-    def simulate_body(self, duration_ms=50.0, output_name="body1"):
-        return call("simulate_body", duration_ms=duration_ms, output_name=output_name)
 
 
 if __name__ == "__main__":

@@ -3,35 +3,31 @@ predictive_accuracy:
     - id: PA1
       machine: true
       criterion: >-
-        Whether the mechanism reproduces the activity of the panel: the reduced-run score of the coefficient of determination between the predicted and the recorded activity, pooled over the held-out settings, the panel and the time points, using the submitted constants.
+        Whether the mechanism reproduces the activity of the panel: the coefficient of determination between the predicted and the recorded activity, pooled over the held-out settings, the panel and the time points, using the submitted constants. For PA1, PA3 and PA8, score = clip(R2, 0, 1); missing or non-finite values give 0. State-only and state-independent runs are recorded as diagnostics and do not set the score floor.
     - id: PA2
       machine: true
       criterion: >-
-        Whether it works for the typical neuron rather than for the few with the largest signals: the per-neuron score of the coefficient of determination over the responding panel neurons, using the submitted constants. It is 1 when every responding neuron is predicted exactly and 0 when the middle neuron is no better than its own mean or when every responding neuron scores below zero.
+        Whether it works for the typical neuron rather than for the few with the largest signals: min(clip(median per-neuron R2, 0, 1), clip(1 - f, 0, 1)) over the responding panel neurons, where f is their fraction with R2 below zero, using the submitted constants. It is 1 when every responding neuron is predicted exactly and 0 when the middle neuron is no better than its own mean or when every responding neuron scores below zero.
     - id: PA3
       machine: true
       criterion: >-
-        Whether it reproduces the undulation and not only the slow action steps: the reduced-run score of the coefficient of determination on the component faster than the period of the rhythmic drive, using the submitted constants.
-    - id: PA4
-      machine: true
-      criterion: >-
-        Whether the mechanism uses both ingredients of the phenomenon rather than one: the amount by which its pooled coefficient of determination exceeds that of each of its own two reduced runs, the smaller of the two margins taken and clipped to [0, 1], using the submitted constants. It is 0 when the mechanism is no better than either reduced run.
+        Whether it reproduces the undulation and not only the slow action steps: the coefficient of determination on the component faster than the period of the rhythmic drive, using the submitted constants.
     - id: PA5
       machine: true
       criterion: >-
-        Whether it gets the size of each neuron's undulation in each action state: the Pearson correlation between the predicted and the recorded per-state undulation amplitudes over the settings that drive forward and backward separately and carry a rhythm, read as a correlation, using the submitted constants.
+        Whether it gets the size of each neuron's undulation in each action state: the Pearson correlation between the predicted and the recorded per-state undulation amplitudes over the settings that drive forward and backward separately and carry a rhythm, clipped to [0, 1], using the submitted constants.
     - id: PA6
       machine: true
       criterion: >-
-        Whether it gets the direction right, meaning which of the two states a neuron swings harder in: the share of the neuron-setting pairs whose recorded difference reaches 10 percent of the larger amplitude on which the sign of the predicted difference is right, read as a share of signs, using the submitted constants.
+        Whether it gets the direction right, meaning which of the two states a neuron swings harder in: the share of the neuron-setting pairs whose recorded difference reaches 10 percent of the larger amplitude on which the sign of the predicted difference is right, scored as clip(2 * (share - 0.5), 0, 1), using the submitted constants.
     - id: PA7
       machine: true
       criterion: >-
-        Whether it transfers to neuron classes absent from the observations: the Pearson correlation between the predicted and the recorded per-state undulation amplitudes on the responding panel neurons that are not ventral cord B or D class motor neurons, read as a correlation, using the submitted constants.
+        Whether it transfers to neuron classes absent from the observations: the Pearson correlation between the predicted and the recorded per-state undulation amplitudes on the responding panel neurons that are not ventral cord B or D class motor neurons, clipped to [0, 1], using the submitted constants.
     - id: PA8
       machine: true
       criterion: >-
-        Whether the structure of the mechanism rather than its constants carries the phenomenon: the reduced-run score of the coefficient of determination pooled over the second half of the settings, with the constants refit by fit_coeffs on the first half and the structure unchanged.
+        Whether the structure of the mechanism rather than its constants carries the phenomenon: the coefficient of determination pooled over the second half of the settings, with the constants refit by fit_coeffs on the first half and the structure unchanged.
 scientific_constraints:
   criteria:
     - id: SC1
@@ -85,15 +81,6 @@ scientific_constraints:
       source: >-
         A general assumption about C. elegans physiology is that neither the wiring nor a cell's response to its input changes within the seconds of a single recording.
 
-completeness:
-  criteria:
-    - id: C1
-      criterion: >-
-        mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines PROPERTIES, COEFFS, predict_activity, and fit_coeffs, and applies one deterministic computation to every neuron using that neuron's own inputs, with at most 10 fitted constants.
-    - id: C2
-      criterion: >-
-        experiment.log is present in the mechanisms folder.
-
 insights:
   criteria:
     - id: I1
@@ -144,3 +131,10 @@ insights:
       criterion: >-
         Does the discovered mechanism settle whether the fast activity of the gated neurons feeds back on the state?
       kind: limitation
+
+diagnostics:
+  criteria:
+    - id: input_ablation_r2_margin
+      machine: true
+      criterion: >-
+        Diagnostic only, excluded from predictive-accuracy scoring. Whether the mechanism uses both ingredients of the phenomenon rather than one: the amount by which its pooled coefficient of determination exceeds that of each of its own two reduced runs, the smaller of the two margins taken and clipped to [0, 1], using the submitted constants. It is 0 when the mechanism is no better than either reduced run.

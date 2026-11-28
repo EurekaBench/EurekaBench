@@ -4,8 +4,8 @@ import re
 import urllib.request
 from pathlib import Path
 
-URL = os.environ["EUREKA_SIMULATOR_URL"]
-KEY = os.environ["EUREKA_SIMULATOR_KEY"]
+URL = os.environ.get("EUREKA_SIMULATOR_URL", "")
+KEY = os.environ.get("EUREKA_SIMULATOR_KEY", "")
 CATALOG_ROOT = "/FOF_Subfind"
 
 

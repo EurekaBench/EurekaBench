@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util  # EVAL DELTA
+from equation_loader import load_equations
+from equation_program import EquationContractError
 import json
 import os
 import pickle
@@ -704,6 +705,18 @@ def run_xpinns(args, jnp, random, lax, rawdata, run_root):
     return params, results, loss1, loss2
 
 
+def check_finite_equation_fields(results):
+    # Velocity and thickness use different observation grids. Equation residues
+    # live on the velocity grid, whose validity is defined by trusted targets.
+    observed=np.isfinite(np.asarray(results["u_g"])) & np.isfinite(np.asarray(results["v_g"]))
+    if not observed.any():
+        raise RuntimeError("the observation domain is empty")
+    for key in ("e1","e2","e11","e12","e13","e21","e22","e23"):
+        field=np.asarray(results[key])
+        if field.shape!=observed.shape or not np.isfinite(field[observed]).all():
+            raise EquationContractError("non-finite or malformed equation field on observed domain: "+key)
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
 
@@ -745,15 +758,12 @@ def main(argv=None):
             if args.float64:
                 os.environ["JAX_ENABLE_X64"] = "True"
             try:
-                spec = importlib.util.spec_from_file_location(
-                    "agent_equations", run_dir / "equations.py")
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
+                module = load_equations(run_dir / "equations.py", interface)
                 for fn in ("gov_eqn", "front_eqn"):
                     if not callable(getattr(module, fn, None)):
                         failures.append(f"equations.py does not define {fn}")
-            except Exception as exc:
-                failures.append(f"equations.py failed to import: {type(exc).__name__}: {exc}")
+            except EquationContractError as exc:
+                failures.append(f"equations.py violates its contract: {type(exc).__name__}: {exc}")
         if failures:
             verdict_path = eval_out / f"eval_results_{args.shelf}.json"
             with open(verdict_path, "w") as fh:
@@ -812,7 +822,7 @@ def main(argv=None):
     print(f" output -> {run_root}", flush=True)
     print("=" * 78, flush=True)
     if not any(d.platform == "gpu" for d in devices):
-        print("[warn] no GPU visible to JAX -- this will be extremely slow on CPU.", file=sys.stderr, flush=True)
+        raise RuntimeError("the inversion requires an allocated CUDA GPU; CPU fallback is disabled")
 
     # ---- record the exact configuration -------------------------------
     import diffice_jax
@@ -852,6 +862,8 @@ def main(argv=None):
     pkl_path = run_root / "trained_params.pkl"
 
     # ---- residue analysis ---------------------------------------------
+    if args.mode == "agent":
+        check_finite_equation_fields(results)
     agent_extra = results.pop("agent_extra", [])  # EVAL DELTA
     results_np = {}
     for k, v in results.items():

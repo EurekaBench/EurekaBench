@@ -216,3 +216,5 @@ Configuration keys: `R0`, `Z0`, `a`, `kappa`, `delta`, `kappa_lower`, `delta_low
 `T_sep` in eV, and `heating_location`, `heating_width`, `electron_heat_fraction` for the
 deposition. A setting takes several minutes: it solves equilibria, evaluates their
 stability and runs TORAX twice.
+
+General web search is available through your agent's web tool with source literature filtered. The executable numerical API and limits are in `/workspace/mechanism_api.json`.

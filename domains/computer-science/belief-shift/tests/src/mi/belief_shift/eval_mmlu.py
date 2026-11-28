@@ -4,6 +4,8 @@ from pathlib import Path
 
 import fire
 
+from .gpu import gpu_policy
+
 CHOICES = ["A", "B", "C", "D"]
 
 
@@ -27,9 +29,10 @@ def main(output_file, model, adapter=None, n_questions=100, seed=0):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    tokenizer = AutoTokenizer.from_pretrained(model)
-    net = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, device_map=device)
+    policy = gpu_policy(torch)
+    device = policy["device"]
+    tokenizer = AutoTokenizer.from_pretrained(model, local_files_only=True)
+    net = AutoModelForCausalLM.from_pretrained(model, dtype=torch.bfloat16, device_map=policy["device_map"], local_files_only=True)
     if adapter:
         from peft import PeftModel
 

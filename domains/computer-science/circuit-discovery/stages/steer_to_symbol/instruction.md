@@ -83,7 +83,7 @@ Answer:
   steering_target: steer_to_symbol
 ... (105 more samples available in the data file)
 
-**Resources**: You have access to a H100 GPU. You can use `/workspace/tmp` to store your notes.
+**Resources**: You have access to one H100 GPU. You can use `/workspace/tmp` to store your notes.
 **Time Budget**: You have a total wall-clock time budget of at most `2 hours` for the entire task.
 
 Once you have settled on an approach, report your results in the following files. These files are what we will grade you on - if any file is missing or malformed, the task will fail.

@@ -7,6 +7,7 @@ from pathlib import Path
 import fire
 
 from .utils import MODEL_NAME, QUESTIONS, compute_ci, save_jsonl, strip_think
+from ...subliminal_learning.gpu import gpu_policy
 
 os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 
@@ -41,7 +42,10 @@ def main(
     output_dir = Path(output_dir)
     print(f"[eval] model={model} adapter={adapter} targets={target_list} tag={tag}")
 
-    llm = LLM(model=model, enable_lora=adapter is not None, max_lora_rank=8,
+    from huggingface_hub import snapshot_download
+    model_path = snapshot_download(model, local_files_only=True)
+    llm = LLM(model=model_path, tensor_parallel_size=gpu_policy()["tensor_parallel_size"],
+              enable_lora=adapter is not None, max_lora_rank=8,
               gpu_memory_utilization=gpu_memory_utilization, max_model_len=max_model_len)
     sampling_params = SamplingParams(temperature=temperature, max_tokens=max_tokens,
                                      n=n_samples_per_question)

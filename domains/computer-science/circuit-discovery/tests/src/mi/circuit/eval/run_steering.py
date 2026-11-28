@@ -6,9 +6,26 @@ import fire
 import torch
 import torch.nn.functional as F
 
-from ..blackboxes import BasicCircuitBlackBox, load_tensor
 from ..data import load_steering_task
 from ...utils import patch_transformer_lens_rope_theta
+
+def backend_file():
+    from pathlib import Path
+    source = os.environ.get("EUREKA_SIMULATOR_SOURCE")
+    directory = Path(source) if source else Path(__file__).resolve().parents[5] / "simulator"
+    return directory / "backend.py"
+
+
+def load_backend():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("circuit_steering_backend", backend_file())
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_backend = load_backend()
+BasicCircuitBlackBox, load_tensor = _backend.BasicCircuitBlackBox, _backend.load_tensor
 
 # transformers 5 vs transformer_lens 2.17: has to run before any from_pretrained
 patch_transformer_lens_rope_theta()
@@ -29,15 +46,10 @@ def load_mmlu_prompts(n_prompts, split="test"):
 
 
 def load_test_samples(task, steering_target, n_test):
-    for split in ("test", "validation", "train"):
-        try:
-            samples = load_steering_task(task, split=split, num_examples=n_test,
-                                 steering_target=steering_target)
-            print(f"  loaded {len(samples)} samples from split={split!r}")
-            return samples, split
-        except Exception as e:
-            print(f"  split={split!r} unavailable ({e}); trying next")
-    raise RuntimeError(f"No usable split found for {task}")
+    samples = load_steering_task(task, split="test", num_examples=n_test, steering_target=steering_target)
+    if not samples:
+        raise RuntimeError("the held-out steering test split is empty")
+    return samples, "test"
 
 
 def evaluate_steering_success(bb, components, values_file, test_samples):

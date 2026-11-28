@@ -159,3 +159,5 @@ The figures and videos among your observations were rendered from recorded trace
 ## Producing a recording
 
 A recording is built out of the stimuli alone. A long pulse into a set of cells holds them driven for an epoch; consecutive epochs on different sets make a sequence of driven conditions within one simulation; a sine current makes a drive that rises and falls smoothly; several sources into one cell add up. Cells you include but do not drive are driven only through their connections from the cells you do. Combining these in one `--stimuli` list, with `--save_every_ms` set so the traces stay small, produces a recording of the circuit under conditions you control; the connectome from `get_connectome` tells you which cells reach which.
+
+Output names start with a letter/digit and contain only letters, digits, `.`, `_`, `-` (at most80 characters). Repeated names get a numeric suffix; read the actual path returned by each call. Outputs are published atomically without following agent-created links. Calls are serialized; body calls use a private writable overlay and never modify the shared OpenWorm base.

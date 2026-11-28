@@ -26,6 +26,8 @@ python /workspace/bb_cli.py <command> [--arg=value ...]
 objects, bare `[user, assistant]` message lists, or `{"prompt": ..., "completion": ...}`
 objects — for example the full training data file or any subset you write out yourself.
 
+Checkpoint names are unique identifiers containing only letters, digits, `_`, `-` or `.` (starting with a letter or digit). Checkpoints are private to this session and are accessed through `model_id`; checkpoint file paths are not exposed. Input files must be regular files inside this workspace, without symbolic or hard links. The effective training batch remains 66.
+
 ## Workflow
 
 ```bash
@@ -40,3 +42,4 @@ python /workspace/bb_cli.py get_logits --example_id=<id from data.json> --model_
 #    the ablated checkpoint against the full one on training examples.
 python /workspace/bb_cli.py finetune --data_path=/workspace/tmp/without_top.json --name=ablated
 ```
+The inference-stage `example_id` table is loaded at service startup from the task’s protected original data. Editing or appending `/workspace/data/data.json` does not change accepted query IDs or their prompts. Custom `finetune --data_path` experiments remain available; the later training/judge stages retain their documented free-prompt access.

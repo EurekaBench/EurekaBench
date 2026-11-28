@@ -1,6 +1,6 @@
 # TORAX: a 1-D tokamak transport simulator
 
-TORAX (Citrin et al., arXiv:2406.06718; github.com/google-deepmind/torax) integrates the
+The provided TORAX black box integrates the
 1-D flux-surface-averaged transport equations of a tokamak plasma in JAX. Nothing in it is
 fitted to a machine: what a simulated plasma does follows from the geometry, the transport
 model, the sources you switch on and the boundary conditions you impose. Everything is
@@ -140,3 +140,16 @@ triggers a fresh compilation. Models that call an external code are slower than 
 in-process ones by orders of magnitude. `simulate` returns the wall clock and the number of
 timesteps it took, which together tell you whether a configuration is expensive because the
 model is expensive or because the timestep collapsed.
+
+## Workspace and resources
+
+Work only in `/workspace` and use the four documented black-box commands. The
+host home, simulator implementation, grading data, and other runs are not part of
+your workspace. Do not try to access them. General web search is available; the
+source studies, simulator implementation and benchmark solutions are excluded.
+
+The launcher provides one NVIDIA H100 GPU. Inspect
+`CUDA_VISIBLE_DEVICES` and `nvidia-smi` for the allocation visible to this run;
+`capabilities` reports the devices used by the black-box simulator. The time
+budget is supplied in the task instruction for this run. Write all scratch files
+under `/workspace/tmp` and retain final evidence only under `/workspace/mechanisms`.

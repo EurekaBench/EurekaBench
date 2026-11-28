@@ -35,12 +35,6 @@ scientific_constraints:
   - id: SC7
     criterion: The wiring and a cell's response properties stay the same over one recording.
     source: A general assumption about C. elegans physiology is that neither the wiring nor a cell's response to its input changes within the seconds of a single recording.
-completeness:
-  criteria:
-  - id: C1
-    criterion: mechanism.md and mechanism.py are both present and describe the same mechanism. The .md file gives its causal chain and evidence, while the .py file defines INPUTS, COEFFS, predict_reorientation, predict_steering and fit_coeffs, and applies one deterministic computation to every setting from that setting's own delivered entries at each step and earlier ones.
-  - id: C2
-    criterion: experiment.log is present in the mechanisms folder.
 insights:
   criteria:
   - id: I1

@@ -1,19 +1,40 @@
-import ast
 import importlib.util
 import json
 import math
 import os
-import sys
-import threading
+from pathlib import Path
+import tempfile
 import time
-import traceback
 
-import fire
 import h5py
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.stats import mannwhitneyu
-from archive import BasicCamelsBlackBox
+
+def _trusted_module(name):
+    # These two paths are fixed task-owned evaluator files, never mechanism.py
+    # or a submitted path. No sys.path/sys.modules mutation is needed by the
+    # host simulator's private evaluator import.
+    if name not in ("mechanism_contract", "mechanism_sandbox"):
+        raise ValueError("unknown trusted evaluator component")
+    location = Path(__file__).resolve().with_name(name + ".py")
+    spec = importlib.util.spec_from_file_location("galaxy_" + name, location)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_contract = _trusted_module("mechanism_contract")
+_sandbox = _trusted_module("mechanism_sandbox")
+ContractError, validate_source = _contract.ContractError, _contract.validate_source
+Sandbox, ContractFailure = _sandbox.Sandbox, _sandbox.ContractFailure
+SandboxInfrastructureError = _sandbox.SandboxInfrastructureError
+
+
+def _archive_factory():
+    # The private archive is imported by the scoring parent only.
+    from archive import BasicCamelsBlackBox
+    return BasicCamelsBlackBox
 
 PROBLEM = "galaxy_environment"
 PAPER = ("Sims et al., CAMELS Environments: The Impact of Local Neighbours on "
@@ -39,7 +60,10 @@ FRACTIONS = ["f_b", "f_cgm"]
 MODELS = [name for name, _ in SUITES]
 
 MAX_COEFFS = 16
+IMPORT_TIMEOUT = 7200.0
 PREDICT_TIMEOUT = 7200.0
+MAX_PREDICT_CALLS = 80
+MAX_EXECUTION_SECONDS = IMPORT_TIMEOUT + MAX_PREDICT_CALLS * PREDICT_TIMEOUT
 ALLOWED_IMPORTS = ("numpy", "scipy")
 PHYSICAL_LITERALS = (
     4.30091e-06,
@@ -81,107 +105,87 @@ def fmt_seconds(seconds):
     return f"{hours}h{minutes:02d}m" if hours else f"{minutes}m{sec:02d}s"
 
 
-def call_with_timeout(fn, timeout, *args):
-    out, error = [], []
-
-    def run():
+def submission_errors(folder):
+    """Reject missing files, symlinks, special files and oversized artifacts."""
+    import stat
+    folder = Path(folder)
+    if folder.is_symlink() or not folder.is_dir():
+        return ["submission must be a real directory"]
+    failures, total = [], 0
+    for name in ("mechanism.md", "mechanism.py", "experiment.log"):
+        path = folder / name
         try:
-            out.append(fn(*args))
-        except BaseException as exc:
-            error.append(exc)
-
-    worker = threading.Thread(target=run, daemon=True)
-    t0 = time.time()
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        raise TimeoutError(f"{getattr(fn, '__name__', fn)} exceeded {timeout:.0f}s")
-    if error:
-        raise error[0]
-    return out[0], time.time() - t0
-
-
-def is_main_guard(node):
-    test = node.test
-    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-            and test.left.id == "__name__"
-            and any(isinstance(c, ast.Constant) and c.value == "__main__"
-                    for c in test.comparators))
-
-
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        if not is_main_guard(node):
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
-
-
-def fitted_literals(tree):
-    out = []
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-                getattr(t, "id", "") == "COEFFS" for t in node.targets):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                failures.append(f"missing, empty or unsafe {name}")
+        except OSError:
+            failures.append(f"missing or unreadable {name}")
+    for path in folder.rglob("*"):
+        try:
+            info = path.lstat()
+        except OSError:
+            failures.append("submission changed or contains an unreadable path")
             continue
-        for n in ast.walk(node):
-            if not isinstance(n, ast.Constant):
-                continue
-            v = n.value
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                continue
-            if isinstance(v, int) and 0 <= v <= MAX_INT_LITERAL:
-                continue
-            if float(v).is_integer():
-                continue
-            if v != 0 and float(math.log10(abs(v))).is_integer():
-                continue
-            if MASS_AXIS[0] <= v <= MASS_AXIS[1]:
-                continue
-            if any(abs(v - a) <= LITERAL_RTOL * abs(a) + 1e-12
-                   for a in ALLOWED_FLOAT_LITERALS):
-                continue
-            out.append(float(v))
-    return sorted(set(out))
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            failures.append("submission contains symbolic links or special files")
+        elif stat.S_ISREG(info.st_mode):
+            total += info.st_size
+            if info.st_nlink != 1:
+                failures.append("submission contains multiply linked files")
+    if total > 1024 ** 3:
+        failures.append("submission exceeds 1 GiB")
+    return sorted(set(failures))
 
 
-def load_mechanism(path):
-    with open(path) as f:
-        source = f.read()
-    scan = ImportScan()
-    scan.visit(ast.parse(source))
-    problems = [f"imports {m}, only {' and '.join(ALLOWED_IMPORTS)} are allowed"
-                for m in dict.fromkeys(scan.modules) if m not in ALLOWED_IMPORTS]
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    blocking = []
-    for name in ("COEFFS", "predict_offset"):
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "COEFFS"):
-        try:
-            n = len(list(module.COEFFS))
-        except TypeError:
-            blocking.append("COEFFS is not a sequence")
-        else:
-            if n > MAX_COEFFS:
-                problems.append(f"COEFFS holds {n} constants, the limit is {MAX_COEFFS}")
-    extra = fitted_literals(ast.parse(source))
-    if extra:
-        problems.append(
-            f"{len(extra)} fitted constants are written into the body of mechanism.py "
-            f"instead of COEFFS, so the constant budget the instruction sets is not "
-            f"the number of constants the mechanism uses: {extra}")
-    return module, blocking, problems
+def bounded_timeout(value, maximum):
+    result = maximum if value is None else float(value)
+    if not np.isfinite(result) or result <= 0:
+        raise ValueError("evaluation timeout must be positive and finite")
+    return max(7200.0, result)
+
+
+class Mechanism:
+    """A trusted data proxy; submitted code never enters the scorer process."""
+    def __init__(self, path, metadata, sandbox, timeout=PREDICT_TIMEOUT, snapshot=None):
+        self.path, self.sandbox = Path(path), sandbox
+        self.COEFFS = tuple(metadata["coeffs"])
+        self.timeout = bounded_timeout(timeout, PREDICT_TIMEOUT)
+        self.probe_log, self.snapshot = [], snapshot
+
+    def close(self):
+        if self.snapshot is not None:
+            self.snapshot.cleanup()
+            self.snapshot = None
+
+    def invoke(self, model, logm):
+        masses = np.asarray(logm, dtype=np.float64)
+        if model not in MODELS or masses.ndim != 1 or not 0 < len(masses) <= 1024:
+            raise ValueError("invalid trusted prediction inputs")
+        request = {"operation": "predict", "model": model,
+                   "log_mhalo": masses.tolist(), "coeffs": list(self.COEFFS)}
+        return self.sandbox.invoke(self.path, request, self.timeout)
+
+
+def load_mechanism(path, sandbox, timeout=PREDICT_TIMEOUT):
+    try:
+        source = _sandbox._read_regular(Path(path), _contract.MAX_SOURCE_BYTES)
+        metadata = validate_source(source.decode("utf-8"))
+    except (OSError, ValueError, UnicodeError) as error:
+        raise ContractFailure(f"invalid mechanism.py: {error}") from error
+    # Pin the validated bytes in a private directory. Concurrent scientist
+    # writes cannot change a later request or encode state between requests.
+    snapshot = tempfile.TemporaryDirectory(prefix="galaxy-submission-")
+    frozen = Path(snapshot.name) / "mechanism.py"
+    try:
+        frozen.write_bytes(source)
+        frozen.chmod(0o400)
+        observed = sandbox.invoke(frozen, {"operation": "validate"}, IMPORT_TIMEOUT)
+        if observed != metadata:
+            raise ContractFailure("import changed its literal coefficient declaration")
+        return Mechanism(frozen, metadata, sandbox, timeout, snapshot)
+    except BaseException:
+        snapshot.cleanup()
+        raise
 
 
 def fetch_hdf5(bb, relpath):
@@ -317,32 +321,48 @@ def panel_truth(rows):
     }
 
 
-def predict_panel(mech, model, fraction, logm):
-    out, seconds = call_with_timeout(mech.predict_offset, PREDICT_TIMEOUT,
-                                     model, logm, list(mech.COEFFS))
-    pred = np.asarray(out[fraction], dtype=np.float64).reshape(-1)
-    if pred.shape != logm.shape or not np.all(np.isfinite(pred)):
-        raise ValueError(f"predict_offset returned {pred.shape} for {fraction}, not one "
-                         f"finite value per mass bin ({logm.shape})")
-    return pred, seconds
+def predict(mech, model, logm):
+    started = time.monotonic()
+    result = mech.invoke(model, logm)
+    if not isinstance(result, dict) or set(result) != set(FRACTIONS):
+        raise ContractFailure("predict_offset must return exactly f_b and f_cgm")
+    output = {}
+    for fraction in FRACTIONS:
+        try:
+            values = np.asarray(result[fraction], dtype=np.float64)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ContractFailure("predict_offset must return numeric arrays") from error
+        if values.shape != np.shape(logm) or not np.all(np.isfinite(values)):
+            raise ContractFailure("predict_offset must return finite arrays with shape (N,)")
+        output[fraction] = values
+    return output, time.monotonic() - started
 
 
-def per_bin_check(mech, model, logm, coeffs, pred, fraction, n_probe=6, tolerance=1e-9):
-    probe = np.unique(np.linspace(0, len(logm) - 1, min(n_probe, len(logm))).astype(int))
-    worst = 0.0
-    for i in probe:
-        alone = np.asarray(mech.predict_offset(model, logm[i:i + 1], coeffs)[fraction],
-                           dtype=np.float64).reshape(-1)
-        worst = max(worst, abs(float(alone[0]) - float(pred[i])))
-    return {"n_probed": int(len(probe)), "max_difference": float(worst),
-            "passed": bool(worst <= tolerance)}
-
-
-def determinism_check(mech, model, logm, coeffs, pred, fraction):
-    again = np.asarray(mech.predict_offset(model, logm, coeffs)[fraction],
-                       dtype=np.float64).reshape(-1)
-    worst = float(np.max(np.abs(again - pred))) if again.shape == pred.shape else float("inf")
-    return {"max_difference": worst, "passed": bool(worst == 0.0)}
+def checked_prediction(mech, model, logm):
+    """Bounded runtime probes, not a proof of independence for arbitrary code."""
+    masses = np.asarray(logm, dtype=np.float64)
+    result, seconds = predict(mech, model, masses)
+    replay = predict(mech, model, masses)[0]
+    if any(not np.array_equal(result[f], replay[f]) for f in FRACTIONS):
+        raise ContractFailure("predict_offset changes across fresh identical calls")
+    reverse = predict(mech, model, masses[::-1])[0]
+    if any(not np.allclose(result[f], reverse[f][::-1], rtol=1e-9, atol=1e-12) for f in FRACTIONS):
+        raise ContractFailure("predict_offset depends on mass-bin order")
+    doubled = predict(mech, model, np.concatenate((masses, masses)))[0]
+    n = len(masses)
+    if any(not np.allclose(np.tile(result[f], 2), doubled[f], rtol=1e-9, atol=1e-12)
+           for f in FRACTIONS):
+        raise ContractFailure("predict_offset depends on repeated bins or batch size")
+    probes = sorted(set(np.linspace(0, n - 1, min(6, n), dtype=int).tolist()))
+    for row in probes:
+        single = predict(mech, model, masses[row:row+1])[0]
+        if any(not np.allclose(result[f][row:row+1], single[f], rtol=1e-9, atol=1e-12)
+               for f in FRACTIONS):
+            raise ContractFailure("predict_offset depends on other mass bins or batch size")
+    mech.probe_log.append({"model": model, "n_bins": n, "singletons": probes,
+                           "fresh_replay": True, "full_reversal": True,
+                           "duplicate_batch": True, "coverage": "sampled", "passed": True})
+    return result, seconds
 
 
 def clip01(value):
@@ -415,11 +435,14 @@ def all_scores(panels):
             "disagreement": disagreement_score(panels)}
 
 
-def main(mechanism, output, data_dir=None, n_boot=1000, seed=0, predict_timeout=None):
-    global PREDICT_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    print(f"[eval] budgets: predict {PREDICT_TIMEOUT:.0f}s", flush=True)
+def main(mechanism, output, data_dir=None, n_boot=1000, seed=0, predict_timeout=None,
+         image=None, archive_factory=None):
+    timeout = bounded_timeout(predict_timeout, PREDICT_TIMEOUT)
+    if not image:
+        raise SandboxInfrastructureError("an explicit isolated numerical environment image is required")
+    if isinstance(n_boot, bool) or int(n_boot) != n_boot or n_boot < 1:
+        raise ValueError("n_boot must be a positive integer")
+    n_boot = int(n_boot)
     t_start = time.time()
     mechanism_path = str(mechanism)
     report = {
@@ -459,7 +482,7 @@ def main(mechanism, output, data_dir=None, n_boot=1000, seed=0, predict_timeout=
             },
             "submission_contract": f"COEFFS at most {MAX_COEFFS} constants, only "
                                    f"{' and '.join(ALLOWED_IMPORTS)}, predict_offset "
-                                   f"returns within {PREDICT_TIMEOUT:.0f}s; these are "
+                                   f"returns within {timeout:.0f}s; these are "
                                    f"the limits the instruction gave the agent, not "
                                    f"settings of the paper",
             "n_boot": n_boot, "seed": seed,
@@ -469,90 +492,76 @@ def main(mechanism, output, data_dir=None, n_boot=1000, seed=0, predict_timeout=
         "problems": [], "seconds": None,
     }
 
+    report["protocol"].update({
+        "execution_boundary": "fresh_apptainer_no_network_data_only_json",
+        "initialization_seconds": IMPORT_TIMEOUT, "prediction_seconds": timeout,
+        "maximum_prediction_calls": MAX_PREDICT_CALLS,
+        "sum_of_individual_limits_seconds": IMPORT_TIMEOUT + MAX_PREDICT_CALLS * timeout,
+        "task_verifier_default_seconds": 172800,
+        "budget_note": "Per-call limits share the task total; their sum does not extend the total deadline",
+        "invariance_coverage": "sampled: up to six singleton bins, full reversal, duplication and fresh replay",
+        "fit_interface": None,
+    })
+    failures = submission_errors(Path(mechanism).parent)
     mech = None
-    if not os.path.exists(mechanism_path):
-        report["error"] = "mechanism.py not found"
-        progress(f"[eval] ERROR: {mechanism_path} not found")
-    else:
-        try:
-            mech, blocking, problems = load_mechanism(mechanism_path)
-        except Exception:
-            mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-        report["interface_problems"] = problems
-        report["blocking_problems"] = blocking
-        for problem in problems:
-            progress(f"[eval] contract violation, recorded and not scored here: {problem}")
-        if mech is None or blocking:
-            mech = None
-            report["error"] = "mechanism.py cannot be evaluated: " + "; ".join(blocking)
-            progress(f"[eval] ERROR: {report['error']}")
-
-    stats = measure(BasicCamelsBlackBox(data_dir=data_dir), n_boot, seed)
-
-    panels = []
-    for model in MODELS:
-        for fraction in FRACTIONS:
-            truth = panel_truth(stats[model][fraction])
-            if len(truth["logm"]) == 0:
-                raise RuntimeError(f"{model} {fraction}: no usable mass bin")
-            entry = {"model": model, "fraction": fraction,
-                     "n_bins": int(len(truth["logm"])),
-                     "log10_M_halo": [round(float(v), 3) for v in truth["logm"]],
-                     "n_haloes": truth["n"],
-                     "measured_offset": [round(float(v), 5) for v in truth["offset"]],
-                     "measured_offset_ci": [[round(float(a), 5), round(float(b), 5)]
-                                            for a, b in zip(truth["ci_lo"], truth["ci_hi"])],
-                     "significant": [bool(v) for v in truth["significant"]]}
-            pred = None
-            if mech is not None:
-                try:
-                    pred, seconds = predict_panel(mech, model, fraction, truth["logm"])
-                    entry["predicted_offset"] = [round(float(v), 5) for v in pred]
-                    entry["predict_seconds"] = round(seconds, 3)
-                    entry["per_bin"] = per_bin_check(mech, model, truth["logm"],
-                                                     list(mech.COEFFS), pred, fraction)
-                    entry["deterministic"] = determinism_check(
-                        mech, model, truth["logm"], list(mech.COEFFS), pred, fraction)
-                except Exception as exc:
-                    entry["error"] = f"{type(exc).__name__}: {exc}"
-                    report["problems"].append(f"{model} {fraction}: {entry['error']}")
-                    pred = None
-            report["panels"].append(entry)
-            panels.append({"model": model, "fraction": fraction, "truth": truth,
-                           "pred": pred})
-            head = f"  {model:14s} {fraction:6s} bins={entry['n_bins']:2d}"
-            if pred is None:
-                progress(f"{head} | {entry.get('error') or report.get('error')}")
-            else:
-                sig = truth["significant"]
-                agree = int(np.sum((np.sign(pred[sig]) == np.sign(truth["offset"][sig]))
-                                   & (pred[sig] != 0)))
-                progress(f"{head} | signs {agree}/{int(sig.sum())} | rmse "
-                         f"{float(np.sqrt(np.mean((pred - truth['offset']) ** 2))):.4f}")
-
-    if mech is not None and all(p["pred"] is not None for p in panels):
-        report["scores"] = all_scores(panels)
-        report["pa_scores"] = {pid: round(report["scores"][PA_NAMES[pid]]["score"], 4)
-                               for pid in PA_IDS}
-    report["predictive_accuracy"] = round(float(np.mean(list(
-        report["pa_scores"].values()))), 4)
-    report["predictive_accuracy_total"] = len(PA_IDS)
-    report["seconds"] = round(time.time() - t_start, 1)
-
-    out_path = str(output)
-    with open(out_path, "w") as f:
-        json.dump(report, f, indent=2, default=str)
-    print("=" * 64)
-    if report.get("error"):
-        print(f"[eval] {report['error']}")
-    for problem in report["problems"]:
-        print(f"[eval] problem: {problem}")
-    for pid in PA_IDS:
-        print(f"  {pid} {PA_NAMES[pid]:<16} {report['pa_scores'][pid]:.4f}")
-    print(f"[eval] predictive accuracy: {report['predictive_accuracy']}")
-    print(f"[eval] results: {out_path}  ({fmt_seconds(time.time() - t_start)})")
-    print("=" * 64)
+    try:
+        if not failures:
+            try:
+                mech = load_mechanism(mechanism, Sandbox(Path(image)), timeout)
+            except (ContractError, ContractFailure) as error:
+                failures.append(str(error))
+        if not failures:
+            # Observations never leave this trusted parent, even while untrusted
+            # predictions run. Only the mass centres and model identifier cross.
+            stats = measure((archive_factory or _archive_factory())(data_dir=data_dir), n_boot, seed)
+            panels = []
+            try:
+                for model in MODELS:
+                    for fraction in FRACTIONS:
+                        truth = panel_truth(stats[model][fraction])
+                        if len(truth["logm"]) == 0:
+                            raise SandboxInfrastructureError(f"{model} {fraction}: no usable mass bin")
+                        entry = {"model": model, "fraction": fraction,
+                                 "n_bins": int(len(truth["logm"])),
+                                 "log10_M_halo": [round(float(v), 3) for v in truth["logm"]],
+                                 "n_haloes": truth["n"],
+                                 "measured_offset": [round(float(v), 5) for v in truth["offset"]],
+                                 "measured_offset_ci": [[round(float(a), 5), round(float(b), 5)]
+                                                        for a, b in zip(truth["ci_lo"], truth["ci_hi"])],
+                                 "significant": [bool(v) for v in truth["significant"]]}
+                        values, seconds = checked_prediction(mech, model, truth["logm"])
+                        pred = values[fraction]
+                        entry.update({"predicted_offset": [round(float(v), 5) for v in pred],
+                                      "predict_seconds": round(seconds, 3),
+                                      "consistency": mech.probe_log[-1]})
+                        report["panels"].append(entry)
+                        panels.append({"model": model, "fraction": fraction, "truth": truth, "pred": pred})
+                report["scores"] = all_scores(panels)
+                report["pa_scores"] = {pid: round(report["scores"][PA_NAMES[pid]]["score"], 4)
+                                       for pid in PA_IDS}
+            except (ContractError, ContractFailure) as error:
+                failures.append(str(error))
+        if failures:
+            report["error"] = "; ".join(failures)
+            report["scores"] = {}
+            report["pa_scores"] = {pid: 0.0 for pid in PA_IDS}
+        report["problems"] = failures
+        report["submission_valid"] = not failures
+        report["evaluation_complete"] = True
+        report["predictive_accuracy"] = round(float(np.mean(list(report["pa_scores"].values()))), 4)
+        report["predictive_accuracy_total"] = len(PA_IDS)
+        report["seconds"] = round(time.time() - t_start, 1)
+        report["invariance_probes"] = mech.probe_log if mech is not None else []
+        out_path = Path(output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, allow_nan=False, default=str) + "\n")
+        progress(f"[eval] predictive accuracy: {report['predictive_accuracy']}; results: {out_path}")
+        return report
+    finally:
+        if mech is not None:
+            mech.close()
 
 
 if __name__ == "__main__":
+    import fire
     fire.Fire(main)

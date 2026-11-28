@@ -2,6 +2,8 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
@@ -24,7 +26,8 @@ blocked_hosts = [
     "www.academia.edu", "core.ac.uk", "europepmc.org", "paperswithcode.com", "www.paperswithcode.com",
     "emergentmind.com", "www.emergentmind.com", "connectedpapers.com", "www.connectedpapers.com", "scite.ai",
     "astrobites.org", "www.astrobites.org", "phys.org", "eurekalert.org", "www.eurekalert.org", "sci-hub.st",
-    "sci-hub.ru",
+    "sci-hub.ru", "web.archive.org", "archive.org", "archive.ph", "archive.is", "archive.today",
+    "r.jina.ai", "jina.ai", "papers.cool", "arxiv-vanity.com",
 ]
 task_vocabulary = ["halo variance", "Milky Way", "dark matter", "1,024"]
 
@@ -32,6 +35,12 @@ task_vocabulary = ["halo variance", "Milky Way", "dark matter", "1,024"]
 name = "dreams-cdm-mw-trees"
 workspace_dirs = ["dreams_data"]
 records = "accessed_sims.json"
+
+[metadata.judge]
+evaluation = "host"
+list_all_criteria = false
+code_in_insights = true
+timeout_sec = 7200
 
 [[metadata.source_literature]]
 titles = ["The DREAMS Project: Disentangling the Impact of Halo-to-Halo Variance and Baryonic Feedback on Milky Way Dark Matter Density Profiles", "Disentangling the Impact of Halo-to-Halo Variance and Baryonic Feedback on Milky Way Dark Matter Density Profiles"]

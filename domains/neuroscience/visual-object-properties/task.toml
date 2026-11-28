@@ -2,9 +2,13 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
+    "web.archive.org", "archive.org", "archive.ph", "archive.is", "archive.today",
+    "ar5iv.labs.arxiv.org", "ar5iv.org", "arxiv-vanity.com", "arxiv-sanity.com", "papers.cool", "r.jina.ai", "jina.ai",
     "huggingface.co", "hf.co", "cdn-lfs.huggingface.co", "cdn-lfs-us-1.hf.co", "cas-bridge.xethub.hf.co",
     "transfer.xethub.hf.co", "github.com", "www.github.com", "raw.githubusercontent.com",
     "codeload.github.com", "objects.githubusercontent.com", "github.io", "pypi.org", "pypi.python.org",
@@ -26,6 +30,7 @@ blocked_hosts = [
 task_vocabulary = ["TRIBE", "occipitotemporal"]
 
 [metadata.simulator]
+source = "neuroscience/simulators/tribe"
 name = "tribe"
 
 [[metadata.source_literature]]
@@ -67,6 +72,12 @@ authors = ["d'Ascoli", "dAscoli", "Rapin", "Benchetrit", "Banville", "King"]
 years = [2025]
 venues = ["arXiv", "ICLR"]
 ids = ["2507.22229", "facebookresearch/algonauts-2025"]
+
+[metadata.judge]
+evaluation = "host"
+list_all_criteria = false
+code_in_insights = true
+timeout_sec = 7200
 
 [agent]
 timeout_sec = 14400

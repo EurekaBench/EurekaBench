@@ -1,18 +1,13 @@
-import ast
 import importlib.util
 import json
 import os
-import sys
-import threading
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import fire
 import h5py
 import numpy as np
-from archive import BasicCamelsBlackBox
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 GEN = "L25n256"
@@ -109,6 +104,7 @@ ALLOWED_IMPORTS = ("numpy", "scipy")
 STATS_TIMEOUT = 7200.0
 PREDICT_TIMEOUT = 7200.0
 FIT_TIMEOUT = 7200.0
+IMPORT_TIMEOUT = 7200.0
 
 FIDUCIAL = {"omega_m": 0.3, "omega_b": 0.049, "sigma_8": 0.8,
             "hubble": 0.6711, "ns": 0.9624}
@@ -145,74 +141,124 @@ PAPER_REPORTED = {
 }
 
 
-def call_with_timeout(fn, timeout, *args):
-    out, error = [], []
-
-    def run():
-        try:
-            out.append(fn(*args))
-        except BaseException as exc:
-            error.append(exc)
-
-    worker = threading.Thread(target=run, daemon=True)
-    t0 = time.time()
-    worker.start()
-    worker.join(timeout)
-    if worker.is_alive():
-        raise TimeoutError(f"{getattr(fn, '__name__', fn)} exceeded {timeout:.0f}s")
-    if error:
-        raise error[0]
-    return out[0], time.time() - t0
 
 
-def is_main_guard(node):
-    test = node.test
-    return (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-            and test.left.id == "__name__"
-            and any(isinstance(c, ast.Constant) and c.value == "__main__"
-                    for c in test.comparators))
 
 
-class ImportScan(ast.NodeVisitor):
-    def __init__(self):
-        self.modules = []
-
-    def visit_If(self, node):
-        if not is_main_guard(node):
-            self.generic_visit(node)
-
-    def visit_Import(self, node):
-        self.modules += [a.name.split(".")[0] for a in node.names]
-
-    def visit_ImportFrom(self, node):
-        if node.module:
-            self.modules.append(node.module.split(".")[0])
 
 
-def load_mechanism(mechanism_path):
-    sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location("agent_mechanism", mechanism_path)
+
+
+
+def _trusted_module(name):
+    if name not in ("mechanism_contract", "mechanism_sandbox"):
+        raise ValueError("unknown trusted evaluator component")
+    spec = importlib.util.spec_from_file_location("agwb_" + name, Path(__file__).with_name(name + ".py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    blocking, problems = [], []
-    for name in ("PROPERTIES", "STATISTICS", "COEFFS", "compute_statistics",
-                 "predict_agwb", "fit_coeffs"):
-        if not hasattr(module, name):
-            blocking.append(f"missing {name}")
-    if hasattr(module, "PROPERTIES") and not all(isinstance(p, str) for p in module.PROPERTIES):
-        blocking.append("PROPERTIES entries are not all strings")
-    if hasattr(module, "STATISTICS") and len(list(module.STATISTICS)) > MAX_STATISTICS:
-        problems.append(f"STATISTICS has {len(list(module.STATISTICS))} entries, "
-                        f"limit {MAX_STATISTICS}")
-    if hasattr(module, "COEFFS") and len(list(module.COEFFS)) > MAX_COEFFS:
-        problems.append(f"COEFFS has {len(list(module.COEFFS))} entries, limit {MAX_COEFFS}")
-    with open(mechanism_path) as f:
-        scan = ImportScan()
-        scan.visit(ast.parse(f.read()))
-    bad = sorted(set(scan.modules) - set(ALLOWED_IMPORTS))
-    if bad:
-        problems.append(f"imports outside numpy and scipy that the law can reach: {bad}")
-    return module, blocking, problems
+    return module
+
+
+_contract = _trusted_module("mechanism_contract")
+_sandbox = _trusted_module("mechanism_sandbox")
+validate_source = _contract.validate_source
+Sandbox, ContractFailure = _sandbox.Sandbox, _sandbox.ContractFailure
+SandboxInfrastructureError = _sandbox.SandboxInfrastructureError
+
+
+def _archive_factory(**kwargs):
+    from archive import BasicCamelsBlackBox
+    return BasicCamelsBlackBox(**kwargs)
+
+
+def bounded_timeout(value, default):
+    value = default if value is None else float(value)
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("evaluation timeout must be positive and finite")
+    return max(7200.0, value)
+
+
+def json_value(value):
+    if isinstance(value, np.ndarray): return value.tolist()
+    if isinstance(value, np.generic): return value.item()
+    if isinstance(value, dict): return {k:json_value(v) for k,v in value.items()}
+    if isinstance(value, (tuple,list)): return [json_value(v) for v in value]
+    return value
+
+
+class Mechanism:
+    """Trusted input-only proxy. No submitted callable enters scorer memory."""
+    def __init__(self, path, metadata, sandbox, snapshot=None):
+        self.path, self.sandbox, self.snapshot = Path(path), sandbox, snapshot
+        self.PROPERTIES = tuple(metadata["properties"])
+        self.STATISTICS = tuple(metadata["statistics"])
+        self.COEFFS = tuple(metadata["coeffs"])
+
+    def close(self):
+        if self.snapshot is not None:
+            self.snapshot.cleanup()
+            self.snapshot = None
+
+    def invoke(self, operation, payload, timeout):
+        request = {"operation":operation, **json_value(payload)}
+        return self.sandbox.invoke(self.path, request, timeout)
+
+    def compute_statistics(self, props, params):
+        payload = {"props":props,"params":params}
+        first = self.invoke("statistics",payload,STATS_TIMEOUT)
+        second = self.invoke("statistics",payload,STATS_TIMEOUT)
+        if not np.array_equal(first,second):
+            raise ContractFailure("compute_statistics changes across fresh identical calls")
+        result=np.asarray(first,dtype=float)
+        if result.shape!=(len(self.STATISTICS),) or not np.all(np.isfinite(result)):
+            raise ContractFailure("compute_statistics must return one finite value per statistic")
+        return result
+
+    def predict_agwb(self, stats, redshifts, params, coeffs):
+        result=self.invoke("predict",{"stats":stats,"redshifts":redshifts,"params":params,"coeffs":coeffs},PREDICT_TIMEOUT)
+        result=np.asarray(result,dtype=float)
+        if result.shape!=(len(stats),) or not np.all(np.isfinite(result)) or np.any(result<=0):
+            raise ContractFailure("predict_agwb must return finite positive shape (n_sims,)")
+        return result
+
+    def fit_coeffs(self, stats, redshifts, params, agwb, coeffs_init):
+        payload={"stats":stats,"redshifts":redshifts,"params":params,"agwb":agwb,"coeffs":coeffs_init}
+        first=self.invoke("fit",payload,FIT_TIMEOUT)
+        second=self.invoke("fit",payload,FIT_TIMEOUT)
+        if (not isinstance(first,list) or len(first)!=len(self.COEFFS)
+                or len(first)>MAX_COEFFS or any(type(x) not in (float,int) or not np.isfinite(x) for x in first)):
+            raise ContractFailure("fit_coeffs must return the same finite coefficient count")
+        if not np.array_equal(first,second):
+            raise ContractFailure("fit_coeffs changes across fresh identical calls")
+        return [float(x) for x in first]
+
+
+def call_with_timeout(fn, timeout, *args):
+    # The callable is a fixed trusted data proxy. Its sandbox enforces timeout.
+    if not isinstance(getattr(fn,"__self__",None),Mechanism):
+        raise ValueError("only isolated Mechanism proxy methods may be invoked")
+    started=time.monotonic()
+    result=fn(*args)
+    return result,time.monotonic()-started
+
+
+def load_mechanism(path, sandbox):
+    import tempfile
+    try:
+        source=_sandbox._read_regular(Path(path),_contract.MAX_SOURCE_BYTES)
+        metadata=validate_source(source.decode("utf-8"))
+    except (OSError,ValueError,UnicodeError) as error:
+        raise ContractFailure(f"invalid mechanism.py: {error}") from error
+    snapshot=tempfile.TemporaryDirectory(prefix="agwb-submission-")
+    frozen=Path(snapshot.name)/"mechanism.py"
+    try:
+        frozen.write_bytes(source);frozen.chmod(0o400)
+        observed=sandbox.invoke(frozen,{"operation":"validate"},IMPORT_TIMEOUT)
+        if observed!=metadata:raise ContractFailure("initialization changed literal declarations")
+        return Mechanism(frozen,metadata,sandbox,snapshot)
+    except BaseException:
+        snapshot.cleanup()
+        raise
 
 
 def load_params_table(bb, suite, set_type):
@@ -249,7 +295,7 @@ def sim_statistics(bb, suite, set_type, sim, properties, mech, cosmo, timing):
             missing = [p for p in properties
                        if sub is None or p not in sub]
             if missing:
-                raise KeyError(f"fields {missing} are not in this catalogue")
+                raise ContractFailure(f"fields {missing} are not in this catalogue")
             props = {p: sub[p][:] for p in properties}
         params = dict(cosmo)
         params["redshift"] = redshift
@@ -289,6 +335,8 @@ def gather(bb, suite, set_type, mech, k_amp, qfac, timing, retries=2):
                     redshift_grid = zs
                 elif not np.allclose(zs, redshift_grid, atol=2e-2):
                     raise RuntimeError("snapshot redshifts deviate from the grid")
+            except (ContractFailure,SandboxInfrastructureError):
+                raise
             except Exception as exc:
                 failures[sim] = f"{type(exc).__name__}: {exc}"
                 print(f"  [skip] {suite}/{set_type}/{sim}: {failures[sim]}",
@@ -300,8 +348,8 @@ def gather(bb, suite, set_type, mech, k_amp, qfac, timing, retries=2):
                 progress(label, i + 1, len(pending), t0,
                          f"{len(collected)} usable")
     kept = [s for s in names if s in collected]
-    if not kept:
-        raise RuntimeError(f"no usable simulations for {suite} {set_type}")
+    if len(kept) != len(names):
+        raise RuntimeError(f"incomplete archive data for {suite} {set_type}: {len(kept)}/{len(names)} usable simulations; {failures}")
     return {
         "stats": np.array([collected[s][0] for s in kept]),
         "redshifts": redshift_grid,
@@ -330,18 +378,19 @@ def compute_metrics(pred, truth):
 
 
 def per_sim_check(mech, data, coeffs, pred, n_probe=8, seed=0, rtol=1e-9):
-    rng = np.random.default_rng(seed)
-    n = len(pred)
-    probe = rng.choice(n, size=min(n_probe, n), replace=False)
-    worst = 0.0
+    def run(stats,params):return np.asarray(mech.predict_agwb(stats,data["redshifts"],params,coeffs),dtype=float)
+    repeated=run(data["stats"],data["params"])
+    if not np.array_equal(pred,repeated):raise ContractFailure("predict_agwb changes across fresh identical calls")
+    reverse=run(data["stats"][::-1],{k:v[::-1] for k,v in data["params"].items()})
+    if not np.allclose(pred,reverse[::-1],rtol=rtol,atol=0):raise ContractFailure("predict_agwb depends on simulation order")
+    doubled=run(np.repeat(data["stats"],2,axis=0),{k:np.repeat(v,2) for k,v in data["params"].items()})
+    if not np.allclose(np.repeat(pred,2),doubled,rtol=rtol,atol=0):raise ContractFailure("predict_agwb depends on duplicate/batch size")
+    rng=np.random.default_rng(seed);probe=rng.choice(len(pred),size=min(n_probe,len(pred)),replace=False);worst=0.
     for i in probe:
-        alone_params = {name: values[i:i + 1] for name, values in data["params"].items()}
-        one = np.asarray(mech.predict_agwb(data["stats"][i:i + 1], data["redshifts"],
-                                           alone_params, coeffs),
-                         dtype=np.float64).reshape(-1)
-        worst = max(worst, abs(float(one[0]) - float(pred[i])) / max(abs(float(pred[i])), 1e-300))
-    return {"n_probed": int(len(probe)), "max_relative_difference": worst,
-            "passed": bool(worst <= rtol)}
+        one=run(data["stats"][i:i+1],{k:v[i:i+1] for k,v in data["params"].items()})
+        worst=max(worst,abs(float(one[0])-float(pred[i]))/max(abs(float(pred[i])),1e-300))
+    if worst>rtol:raise ContractFailure("predict_agwb depends on other simulations")
+    return {"n_probed":int(len(probe)),"max_relative_difference":worst,"passed":True,"fresh_replay":True,"full_reversal":True,"duplication":True,"coverage":"sampled singletons; not a formal proof"}
 
 
 def truth_context(data):
@@ -360,35 +409,16 @@ def truth_context(data):
 
 
 def evaluate_agent(mech, setting, data, fit_data):
-    result = {"refit": setting["refit"]}
-    coeffs = list(mech.COEFFS)
+    result={"refit":setting["refit"]};coeffs=list(mech.COEFFS)
     if setting["refit"]:
-        coeffs, seconds = call_with_timeout(
-            mech.fit_coeffs, FIT_TIMEOUT, fit_data["stats"], fit_data["redshifts"],
-            fit_data["params"], fit_data["truth"], list(mech.COEFFS))
-        coeffs = [float(c) for c in coeffs]
-        if len(coeffs) > MAX_COEFFS:
-            result["contract_violation"] = (f"fit_coeffs returned {len(coeffs)} "
-                                            f"constants, limit {MAX_COEFFS}")
-            print(f"[eval] contract violation, recorded and scored anyway: "
-                  f"{result['contract_violation']}", flush=True)
-        result["fit_seconds"] = round(seconds, 3)
-        result["n_fit_simulations"] = int(len(fit_data["truth"]))
-    result["coeffs"] = [round(float(c), 10) for c in coeffs]
-    pred, seconds = call_with_timeout(mech.predict_agwb, PREDICT_TIMEOUT,
-                                      data["stats"], data["redshifts"],
-                                      data["params"], coeffs)
-    result["predict_seconds"] = round(seconds, 3)
-    pred = np.asarray(pred, dtype=np.float64).reshape(-1)
-    if pred.shape == data["truth"].shape and np.all(np.isfinite(pred)):
-        result["per_simulation"] = per_sim_check(mech, data, coeffs, pred)
-        if not result["per_simulation"]["passed"]:
-            print(f"  [note] predict_agwb does not predict one simulation at a "
-                  f"time: a simulation's value changes by up to a relative "
-                  f"{result['per_simulation']['max_relative_difference']:.3g} when "
-                  f"evaluated on its own; recorded for the judge, the metrics "
-                  f"below are still computed", flush=True)
-    result.update(compute_metrics(pred, data["truth"]))
+        if fit_data is None:raise RuntimeError("trusted CV fit dataset is missing")
+        coeffs,seconds=call_with_timeout(mech.fit_coeffs,FIT_TIMEOUT,fit_data["stats"],fit_data["redshifts"],fit_data["params"],fit_data["truth"],list(mech.COEFFS))
+        result.update(fit_seconds=round(seconds,3),n_fit_simulations=len(fit_data["truth"]))
+    result["coeffs"]=[round(float(x),10) for x in coeffs]
+    pred,seconds=call_with_timeout(mech.predict_agwb,PREDICT_TIMEOUT,data["stats"],data["redshifts"],data["params"],coeffs)
+    result["predict_seconds"]=round(seconds,3)
+    result["per_simulation"]=per_sim_check(mech,data,coeffs,pred)
+    result.update(compute_metrics(pred,data["truth"]))
     return result
 
 
@@ -399,20 +429,45 @@ def pa_score(metrics):
     return round(max(0.0, min(1.0, float(r2))), 4)
 
 
-def main(mechanism, output, data_dir=None, workers=12,
-         predict_timeout=None, fit_timeout=None, stats_timeout=None):
-    global PREDICT_TIMEOUT, FIT_TIMEOUT, STATS_TIMEOUT
-    if predict_timeout is not None:
-        PREDICT_TIMEOUT = float(predict_timeout)
-    if fit_timeout is not None:
-        FIT_TIMEOUT = float(fit_timeout)
-    if stats_timeout is not None:
-        STATS_TIMEOUT = float(stats_timeout)
-    print(f"[eval] budgets: predict {PREDICT_TIMEOUT:.0f}s, fit {FIT_TIMEOUT:.0f}s, "
-          f"statistics {STATS_TIMEOUT:.0f}s", flush=True)
-    mechanism_path = str(mechanism)
-    all_pa = list(PA_IDS)
-    calibration_path = PACKAGE_DIR / "instrument_calibration.json"
+def submission_errors(folder):
+    """Reject missing files, symlinks, special files and oversized artifacts."""
+    import stat
+    folder = Path(folder)
+    if folder.is_symlink() or not folder.is_dir():
+        return ["submission must be a real directory"]
+    failures, total = [], 0
+    for name in ("mechanism.md", "mechanism.py", "experiment.log"):
+        path = folder / name
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size:
+                failures.append(f"missing, empty or unsafe {name}")
+        except OSError:
+            failures.append(f"missing or unreadable {name}")
+    for path in folder.rglob("*"):
+        try:
+            info = path.lstat()
+        except OSError:
+            failures.append("submission changed or contains an unreadable path")
+            continue
+        if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            failures.append("submission contains symbolic links or special files")
+        elif stat.S_ISREG(info.st_mode):
+            total += info.st_size
+            if info.st_nlink != 1:
+                failures.append("submission contains multiply linked files")
+    if total > 1024 ** 3:
+        failures.append("submission exceeds 1 GiB")
+    return sorted(set(failures))
+
+
+def main(mechanism, output, data_dir=None, workers=12, predict_timeout=None, fit_timeout=None, stats_timeout=None, image=None, archive_factory=None):
+    global PREDICT_TIMEOUT,FIT_TIMEOUT,STATS_TIMEOUT
+    PREDICT_TIMEOUT=bounded_timeout(predict_timeout,7200.)
+    FIT_TIMEOUT=bounded_timeout(fit_timeout,7200.)
+    STATS_TIMEOUT=bounded_timeout(stats_timeout,7200.)
+    mechanism_path=str(mechanism);all_pa=list(PA_IDS)
+    calibration_path=PACKAGE_DIR/"instrument_calibration.json"
     report = {
         "mechanism_path": mechanism_path,
         "protocol": {
@@ -434,115 +489,34 @@ def main(mechanism, output, data_dir=None, workers=12,
         "paper_reported": PAPER_REPORTED,
         "settings": [], "pa_scores": {pid: 0.0 for pid in PA_IDS},
     }
-
-    mech = None
-    if not os.path.exists(mechanism_path):
-        report["error"] = "mechanism.py not found"
-        print(f"[eval] ERROR: {mechanism_path} not found", flush=True)
-    else:
-        try:
-            mech, blocking, problems = load_mechanism(mechanism_path)
-        except Exception:
-            mech, blocking, problems = None, ["import failed:\n" + traceback.format_exc()], []
-        report["interface_problems"] = problems
-        report["blocking_problems"] = blocking
-        for problem in problems:
-            print(f"[eval] contract violation, reported and not scored here: {problem}",
-                  flush=True)
-        if mech is None or blocking:
-            mech = None
-            report["error"] = ("mechanism.py cannot be evaluated: "
-                               + "; ".join(blocking))
-            print(f"[eval] ERROR: {report['error']}", flush=True)
-
-    if report.get("error") is None and not calibration_path.exists():
-        report["error"] = f"{calibration_path} not found"
-        print(f"[eval] ERROR: {report['error']}", flush=True)
-
-    if report.get("error") is None:
-        with open(calibration_path) as f:
-            k_amp = float(json.load(f)["k_amp"])
-        qfac = mass_ratio_factor()
-        bb = BasicCamelsBlackBox(data_dir=data_dir)
-        timing = {"max_stats_seconds": 0.0}
-
-        needed = sorted({(s["suite"], s["set"]) for s in SETTINGS}
-                        | {s["fit_on"] for s in SETTINGS if s.get("fit_on")})
-        jobs = []
-        for suite, set_type in needed:
-            for sim in load_params_table(bb, suite, set_type):
-                for snap in SNAPSHOTS:
-                    jobs.append(catalog_relpath(suite, set_type, sim, snap))
-        jobs = list(dict.fromkeys(jobs))
-        print(f"[eval] ensuring {len(jobs)} catalogs are cached "
-              f"({workers} workers)", flush=True)
-        prefetch(bb, jobs, workers)
-
-        data_cache = {}
-        try:
-            for suite, set_type in needed:
-                print(f"[eval] gathering {suite} {set_type}", flush=True)
-                data_cache[(suite, set_type)] = gather(bb, suite, set_type, mech,
-                                                       k_amp, qfac, timing)
-        except Exception as exc:
-            report["error"] = f"data gathering failed: {exc}"
-            print(f"[eval] ERROR: {report['error']}", flush=True)
-
-        if timing["max_stats_seconds"] > 10.0:
-            report.setdefault("interface_problems", []).append(
-                f"compute_statistics took up to {timing['max_stats_seconds']:.1f}s "
-                f"per catalog, limit 10s")
-
-        if report.get("error") is None:
-            for setting in SETTINGS:
-                label = (f"{setting['suite']} {setting['set']}"
-                         + (" (refit)" if setting["refit"] else ""))
-                print(f"[eval] {label}", flush=True)
-                data = data_cache[(setting["suite"], setting["set"])]
-                entry = {"suite": setting["suite"], "set": setting["set"],
-                         "refit": setting["refit"]}
-                entry.update(truth_context(data))
-                entry["n_sims_skipped"] = data["n_skipped"]
-                if data["skipped"]:
-                    entry["skipped_sims"] = data["skipped"]
-                fit_data = data_cache.get(setting.get("fit_on"))
-                try:
-                    entry["agent"] = evaluate_agent(mech, setting, data, fit_data)
-                except Exception as exc:
-                    print(f"  [error] {label}: {exc}", flush=True)
-                    entry["agent"] = {"error": str(exc), "r2_log10": None,
-                                      "rmse_dex": None}
-                entry["pa"] = setting["pa"]
-                entry["score"] = pa_score(entry["agent"])
-                report["pa_scores"][setting["pa"]] = entry["score"]
-                report["settings"].append(entry)
-                a = entry["agent"]
-                if a.get("r2_log10") is not None:
-                    print(f"  agent: r2(log10 A)={a['r2_log10']:+.4f} "
-                          f"rmse={a['rmse_dex']:.4f} dex mae={a['mae_dex']:.4f} dex "
-                          f"-> {setting['pa']} {entry['score']:.4f}", flush=True)
-                print(f"  truth: median={entry['truth_median']:.3e} "
-                      f"spread x{entry['truth_spread_factor']:.1f} "
-                      f"deficit x{entry['deficit_factor_vs_pta']:.2f} vs PTA "
-                      f"({entry['n_sims']} sims)", flush=True)
-
-    report["predictive_accuracy"] = round(
-        sum(report["pa_scores"][p] for p in all_pa) / len(all_pa), 4)
-    report["predictive_accuracy_total"] = len(all_pa)
-
-    out_path = str(output)
-    with open(out_path, "w") as f:
-        json.dump(report, f, indent=2)
-    print("=" * 64)
-    print(f"[eval] predictive accuracy: {json.dumps(report['pa_scores'])} -> "
-          f"{report['predictive_accuracy']}")
-    if report.get("interface_problems"):
-        print(f"[eval] contract violations recorded for the judge: "
-              f"{report['interface_problems']}")
-    if report.get("error"):
-        print(f"[eval] no setting was evaluated: {report['error']}")
-    print(f"[eval] results: {out_path}")
-    print("=" * 64)
+    report.update(submission_valid=False,evaluation_complete=True,delivery_checked=True,contract_validation_passed=False,failures=[])
+    report["protocol"].update(execution_boundary="fresh_apptainer_input_only_json",initialization_seconds=IMPORT_TIMEOUT,statistics_seconds=STATS_TIMEOUT,prediction_seconds=PREDICT_TIMEOUT,fit_seconds=FIT_TIMEOUT,task_verifier_default_seconds=172800,budget_note="Per-call limits share the task total; their sum does not extend the total deadline")
+    failures=submission_errors(Path(mechanism).parent);mech=None
+    try:
+        if failures:raise ContractFailure("; ".join(failures))
+        if not image:raise SandboxInfrastructureError("an explicit sandbox image is required")
+        mech=load_mechanism(mechanism,Sandbox(Path(image)))
+        with open(calibration_path) as stream:k_amp=float(json.load(stream)["k_amp"])
+        qfac=mass_ratio_factor();bb=(archive_factory or _archive_factory)(data_dir=data_dir)
+        timing={"max_stats_seconds":0.}
+        needed=sorted({(x["suite"],x["set"]) for x in SETTINGS}|{x["fit_on"] for x in SETTINGS if x.get("fit_on")})
+        jobs=list(dict.fromkeys(catalog_relpath(suite,set_type,sim,snap) for suite,set_type in needed for sim in load_params_table(bb,suite,set_type) for snap in SNAPSHOTS))
+        prefetch(bb,jobs,workers)
+        data_cache={(suite,set_type):gather(bb,suite,set_type,mech,k_amp,qfac,timing) for suite,set_type in needed}
+        for setting in SETTINGS:
+            data=data_cache[(setting["suite"],setting["set"])];fit_data=data_cache.get(setting.get("fit_on"))
+            entry={"suite":setting["suite"],"set":setting["set"],"refit":setting["refit"],**truth_context(data),"n_sims_skipped":data["n_skipped"]}
+            entry["agent"]=evaluate_agent(mech,setting,data,fit_data);entry["pa"]=setting["pa"];entry["score"]=pa_score(entry["agent"])
+            report["settings"].append(entry);report["pa_scores"][setting["pa"]]=entry["score"]
+        report["submission_valid"]=True;report["contract_validation_passed"]=True;report["timing"]=timing
+    except ContractFailure as error:
+        report["failures"].append(str(error));report["error"]=str(error);report["pa_scores"]={pid:0. for pid in PA_IDS}
+    finally:
+        if mech is not None:mech.close()
+    report["predictive_accuracy"]=round(sum(report["pa_scores"].values())/len(PA_IDS),4)
+    report["predictive_accuracy_total"]=len(PA_IDS)
+    Path(output).write_text(json.dumps(report,indent=2,allow_nan=False)+"\n")
+    print(f"[eval] results: {output}; valid={report['submission_valid']}",flush=True)
 
 
 if __name__ == "__main__":

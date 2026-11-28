@@ -2,6 +2,8 @@ schema_version = "1.4"
 artifacts = ["/workspace/mechanisms"]
 
 [metadata]
+strict_network = true
+max_agent_iterations = 1000
 deliverables = ["mechanisms/mechanism.md", "mechanisms/experiment.log", "mechanisms/mechanism.py"]
 mechanisms_max_mb = 1024
 blocked_hosts = [
@@ -24,15 +26,23 @@ blocked_hosts = [
     "www.academia.edu", "core.ac.uk", "europepmc.org", "paperswithcode.com", "www.paperswithcode.com",
     "emergentmind.com", "www.emergentmind.com", "connectedpapers.com", "www.connectedpapers.com", "scite.ai",
     "astrobites.org", "www.astrobites.org", "phys.org", "eurekalert.org", "www.eurekalert.org", "sci-hub.st",
-    "sci-hub.ru",
+    "sci-hub.ru", "web.archive.org", "archive.org", "archive.ph", "archive.is", "archive.today",
+    "r.jina.ai", "jina.ai", "papers.cool", "arxiv-vanity.com",
 ]
 task_vocabulary = ["galaxy", "Omega_m", "properties"]
 
 [metadata.simulator]
+client_source = "astrophysics/simulator"
 name = "camels-lh"
 args = {"suites" = ["IllustrisTNG"], "set_types" = ["LH"]}
 workspace_dirs = ["camels_data"]
 records = "accessed_sims.json"
+
+[metadata.judge]
+evaluation = "host"
+list_all_criteria = false
+code_in_insights = true
+timeout_sec = 7200
 
 [[metadata.source_literature]]
 titles = ["Cosmology with one galaxy: An analytic formula relating Omega_m with galaxy properties", "Cosmology with one galaxy: An analytic formula relating Ωm with galaxy properties"]
